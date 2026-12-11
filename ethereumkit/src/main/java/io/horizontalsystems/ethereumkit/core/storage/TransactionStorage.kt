@@ -1,6 +1,8 @@
 package io.horizontalsystems.ethereumkit.core.storage
 
 import androidx.room.RoomRawQuery
+import androidx.room.immediateTransaction
+import androidx.room.useWriterConnection
 import io.horizontalsystems.ethereumkit.core.IRawTransactionBroadcastStorage
 import io.horizontalsystems.ethereumkit.core.ITransactionStorage
 import io.horizontalsystems.ethereumkit.core.toRawHexString
@@ -10,16 +12,22 @@ import io.horizontalsystems.ethereumkit.models.RawTransactionBroadcastRecord
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.horizontalsystems.ethereumkit.models.TransactionTag
 
-class TransactionStorage(database: TransactionDatabase) : ITransactionStorage, IRawTransactionBroadcastStorage {
+class TransactionStorage(private val database: TransactionDatabase) : ITransactionStorage, IRawTransactionBroadcastStorage {
     private val transactionDao = database.transactionDao()
     private val tagsDao = database.transactionTagDao()
     private val rawTransactionBroadcastDao = database.rawTransactionBroadcastDao()
+
+    override suspend fun <R> inTransaction(block: suspend () -> R): R =
+        database.useWriterConnection { connection -> connection.immediateTransaction { block() } }
 
     override suspend fun getTransactions(hashes: List<ByteArray>): List<Transaction> =
         transactionDao.getTransactions(hashes)
 
     override suspend fun getTransaction(hash: ByteArray): Transaction? =
         transactionDao.getTransaction(hash)
+
+    override suspend fun getOldestBlockNumber(): Long? =
+        transactionDao.getOldestBlockNumber()
 
     override suspend fun getTransactionsBefore(
         tags: List<List<String>>,
@@ -162,8 +170,19 @@ class TransactionStorage(database: TransactionDatabase) : ITransactionStorage, I
         transactionDao.insertInternalTransactions(internalTransactions)
     }
 
+    override suspend fun deleteInternalTransactions(hashes: List<ByteArray>) {
+        transactionDao.deleteInternalTransactions(hashes)
+    }
+
     override suspend fun saveTags(tags: List<TransactionTag>) {
         tagsDao.insert(tags)
+    }
+
+    override suspend fun getTagNames(hash: ByteArray): List<String> =
+        tagsDao.getTagNames(hash)
+
+    override suspend fun deleteTags(hashes: List<ByteArray>) {
+        tagsDao.delete(hashes)
     }
 
     override suspend fun getDistinctTokenContractAddresses(): List<String> {

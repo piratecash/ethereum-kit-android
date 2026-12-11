@@ -19,7 +19,28 @@ data class ProviderTransaction(
     val input: ByteArray,
     var cumulativeGasUsed: Long? = null,
     var gasUsed: Long? = null
-)
+) {
+
+    /** Status the explorer states outright; null when it can only be guessed from the gas. */
+    val explicitFailed: Boolean?
+        get() = txReceiptStatus?.let { it != 1 } ?: isError?.let { it != 0 }
+
+    fun ethereumTransaction() = Transaction(
+        hash = hash,
+        timestamp = timestamp,
+        isFailed = explicitFailed ?: (gasUsed == gasLimit),
+        blockNumber = blockNumber,
+        transactionIndex = transactionIndex,
+        from = from,
+        to = to,
+        value = value,
+        input = input,
+        nonce = nonce,
+        gasPrice = gasPrice,
+        gasUsed = gasUsed
+    )
+
+}
 
 data class ProviderTokenTransaction(
     var blockNumber: Long,
@@ -46,7 +67,39 @@ data class ProviderTokenTransaction(
     val transactionSender: Address? = null,
     /** False when the token's decimals() call failed and [tokenDecimal] is a guess. */
     val tokenMetaResolved: Boolean = true
-)
+) {
+
+    fun ethereumTransaction() = Transaction(
+        hash = hash,
+        timestamp = timestamp,
+        isFailed = false,
+        blockNumber = blockNumber,
+        transactionIndex = transactionIndex,
+        // Never `from`: that is the token transfer's sender, and passing it off as the
+        // transaction's sender makes swap decorators treat the output as sent to a third party.
+        from = transactionSender,
+        to = null,
+        value = null,
+        input = input,
+        nonce = nonce,
+        gasPrice = gasPrice,
+        gasLimit = gasLimit,
+        gasUsed = gasUsed
+    )
+
+    fun eip20Event() = Eip20Event(
+        hash = hash,
+        blockNumber = blockNumber,
+        contractAddress = contractAddress,
+        from = from,
+        to = to,
+        value = value,
+        tokenName = tokenName,
+        tokenSymbol = tokenSymbol,
+        tokenDecimal = tokenDecimal
+    )
+
+}
 
 data class ProviderInternalTransaction(
     val hash: ByteArray,
@@ -65,6 +118,13 @@ data class ProviderInternalTransaction(
         from = from,
         to = to,
         value = value
+    )
+
+    fun ethereumTransaction() = Transaction(
+        hash = hash,
+        timestamp = timestamp,
+        isFailed = false,
+        blockNumber = blockNumber,
     )
 
 }

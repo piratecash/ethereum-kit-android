@@ -4,14 +4,20 @@ import io.horizontalsystems.ethereumkit.decorations.DecorationManager
 import io.horizontalsystems.ethereumkit.models.Address
 import io.horizontalsystems.ethereumkit.models.FullRpcTransaction
 import io.horizontalsystems.ethereumkit.models.FullTransaction
+import io.horizontalsystems.ethereumkit.models.InternalTransaction
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.horizontalsystems.ethereumkit.models.TransactionData
+import io.horizontalsystems.ethereumkit.models.TransactionReplacement
 import io.horizontalsystems.ethereumkit.models.TransactionTag
+import io.horizontalsystems.ethereumkit.models.mergedWith
+import io.horizontalsystems.ethereumkit.models.transfers
 import io.reactivex.BackpressureStrategy
 import io.reactivex.Flowable
 import io.reactivex.Single
 import io.reactivex.subjects.PublishSubject
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.rx2.rxSingle
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -77,42 +83,13 @@ class TransactionManager(
         }
     }
 
+    private suspend fun storedByHash(transactions: List<Transaction>): Map<String, Transaction> =
+        storage.getTransactions(hashes = transactions.map { it.hash }).associateBy { it.hashString }
+
     private suspend fun save(transactions: List<Transaction>) {
-        val existingTransactions = storage.getTransactions(hashes = transactions.map { it.hash }).associateBy { it.hashString }
+        val existingTransactions = storedByHash(transactions)
 
-        val mergedTransactions = transactions.map { newTx ->
-            val existingTx = existingTransactions[newTx.hashString]
-
-            if (existingTx != null) {
-                Transaction(
-                    hash = existingTx.hash,
-                    timestamp = newTx.timestamp,
-                    isFailed = existingTx.isFailed || newTx.isFailed,
-
-                    blockNumber = newTx.blockNumber ?: existingTx.blockNumber,
-                    transactionIndex = newTx.transactionIndex ?: existingTx.transactionIndex,
-                    from = newTx.from ?: existingTx.from,
-                    to = newTx.to ?: existingTx.to,
-                    value = newTx.value ?: existingTx.value,
-                    input = newTx.input.takeIf { it?.isNotEmpty() == true } ?: existingTx.input,
-                    nonce = newTx.nonce ?: existingTx.nonce,
-                    gasPrice = newTx.gasPrice ?: existingTx.gasPrice,
-                    maxFeePerGas = newTx.maxFeePerGas ?: existingTx.maxFeePerGas,
-                    maxPriorityFeePerGas = newTx.maxPriorityFeePerGas ?: existingTx.maxPriorityFeePerGas,
-                    gasLimit = newTx.gasLimit ?: existingTx.gasLimit,
-                    gasUsed = newTx.gasUsed ?: existingTx.gasUsed,
-
-                    replacedWith = newTx.replacedWith ?: existingTx.replacedWith,
-
-                    type = newTx.type ?: existingTx.type,
-                    authorizationDelegates = newTx.authorizationDelegates ?: existingTx.authorizationDelegates
-                )
-            } else {
-                newTx
-            }
-        }
-
-        storage.save(mergedTransactions)
+        storage.save(transactions.map { newTx -> existingTransactions[newTx.hashString]?.mergedWith(newTx) ?: newTx })
     }
 
     // Not cancellable: a disposed caller must not leave transactions saved without their tags.
@@ -138,10 +115,8 @@ class TransactionManager(
 
         fullTransactions.forEach { fullTransaction ->
             val tags = fullTransaction.decoration.tags()
-            val transactionHash = fullTransaction.transaction.hash
-            val transactionTags = tags.map { TransactionTag(it, transactionHash) }
 
-            allTags.addAll(transactionTags)
+            allTags.addAll(fullTransaction.tagRows(tags))
             transactionWithTags.add(TransactionWithTags(fullTransaction, tags))
         }
 
@@ -152,6 +127,60 @@ class TransactionManager(
 
         return fullTransactions
     }
+
+    /**
+     * Rewrites stored transactions with what explorer lists say about them, one [TransactionReplacement] per hash.
+     * Unlike [handle] it publishes nothing to the flowables.
+     */
+    internal suspend fun replace(replacements: List<TransactionReplacement>, eip20Storage: IEip20Storage) {
+        replacements.chunked(REPLACE_BATCH).forEach { batch ->
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) { handleMutex.withLock { replaceLocked(batch, eip20Storage) } }
+        }
+    }
+
+    // The events live in their own database, so a failure between the two steps is repaired by the next rescan.
+    private suspend fun replaceLocked(replacements: List<TransactionReplacement>, eip20Storage: IEip20Storage) {
+        val withEvents = replacements.filter { it.events != null }
+        if (withEvents.isNotEmpty()) {
+            eip20Storage.replaceEventsByHashes(withEvents.map { it.hash }, withEvents.flatMap { it.events.orEmpty() })
+        }
+
+        val hashes = replacements.map { it.hash }
+        val existingTransactions = storedByHash(replacements.map { it.transaction })
+        val transactions = replacements.map { it.appliedTo(existingTransactions[it.transaction.hashString]) }
+
+        val storedInternals = storage.getInternalTransactionsByHashes(hashes)
+        val changed = replacements.withChangedInternals(storedInternals)
+        val changedHashes = changed.map { it.transaction.hashString }.toSet()
+        val newInternals = changed.flatMap { it.internalTransactions.orEmpty() }.distinct()
+
+        // Decorators read databases of their own, which Room on Android cannot do inside a transaction of this one.
+        val fullTransactions = decorationManager.decorateTransactions(
+            transactions,
+            storedInternals.filter { it.hashString !in changedHashes } + newInternals
+        )
+
+        storage.inTransaction {
+            storage.deleteInternalTransactions(changed.map { it.hash })
+            storage.saveInternalTransactions(newInternals)
+            storage.save(transactions)
+            storage.deleteTags(hashes)
+            storage.saveTags(fullTransactions.flatMap { it.tagRows(it.decoration.tags()) })
+        }
+    }
+
+    // Explorers number traces differently: rewriting an unchanged set under new ids would make ordinary
+    // sync add the same transfers of its checkpoint block once more.
+    private fun List<TransactionReplacement>.withChangedInternals(stored: List<InternalTransaction>): List<TransactionReplacement> {
+        val storedByHash = stored.groupBy { it.hashString }
+        return filter {
+            it.internalTransactions != null &&
+                it.internalTransactions.transfers() != storedByHash[it.transaction.hashString].orEmpty().transfers()
+        }
+    }
+
+    private fun FullTransaction.tagRows(names: List<String>) = names.map { TransactionTag(it, transaction.hash) }
 
     fun etherTransferTransactionData(address: Address, value: BigInteger): TransactionData {
         return TransactionData(address, value, byteArrayOf())
@@ -212,5 +241,10 @@ class TransactionManager(
         val transaction: FullTransaction,
         val tags: List<String>
     )
+
+    private companion object {
+        // Decorators read by hash up to this many transactions and whole tables above it.
+        const val REPLACE_BATCH = 100
+    }
 
 }

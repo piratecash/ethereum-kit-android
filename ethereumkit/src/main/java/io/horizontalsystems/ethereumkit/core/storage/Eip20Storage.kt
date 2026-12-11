@@ -36,6 +36,10 @@ class Eip20Storage(
     override suspend fun getEventsByHashes(hashes: List<ByteArray>): List<Eip20Event> =
         erc20EventDao.getEip20EventsByHashes(hashes)
 
+    override suspend fun replaceEventsByHashes(hashes: List<ByteArray>, events: List<Eip20Event>) {
+        erc20EventDao.replaceByHashes(hashes, events)
+    }
+
     override suspend fun deleteZeroValueDuplicate(
         hash: ByteArray,
         contractAddress: Address,

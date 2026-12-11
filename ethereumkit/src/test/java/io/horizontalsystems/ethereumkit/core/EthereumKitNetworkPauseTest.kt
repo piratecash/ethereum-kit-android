@@ -332,6 +332,7 @@ class EthereumKitNetworkPauseTest {
             scanHistoricalEip20Requested = scanHistoricalEip20Requested,
             transactionSyncSourceStorage = mockk(relaxed = true),
             rawTransactionBroadcaster = rawTransactionBroadcaster,
+            transactionRescanner = mockk(),
             lastScannedBlock = null,
             state = EthereumKitState().apply {
                 lastBlockHeight = storedBlockHeight
@@ -379,6 +380,7 @@ class EthereumKitNetworkPauseTest {
         override suspend fun getEvents(): List<Eip20Event> = suspended(emptyList())
         override suspend fun getEventsByHashes(hashes: List<ByteArray>): List<Eip20Event> = suspended(emptyList())
         override suspend fun save(events: List<Eip20Event>) = Unit
+        override suspend fun replaceEventsByHashes(hashes: List<ByteArray>, events: List<Eip20Event>) = Unit
         override suspend fun saveIfAbsent(events: List<Eip20Event>) = Unit
         override suspend fun deleteZeroValueDuplicate(hash: ByteArray, contractAddress: Address, from: Address, to: Address) = Unit
         override suspend fun saveSyncBlockInfo(lastScannedBlock: Long?, historicalMinScannedBlock: Long?) = Unit

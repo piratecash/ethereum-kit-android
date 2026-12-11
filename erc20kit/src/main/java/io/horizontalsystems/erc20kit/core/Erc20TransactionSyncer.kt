@@ -121,21 +121,3 @@ class Erc20TransactionSyncer(
         private const val CURSOR_SANITY_MARGIN = 1_000_000L
     }
 }
-
-internal fun ProviderTokenTransaction.ethereumTransaction() = Transaction(
-    hash = hash,
-    timestamp = timestamp,
-    isFailed = false,
-    blockNumber = blockNumber,
-    transactionIndex = transactionIndex,
-    // Never `from`: that is the token transfer's sender, and passing it off as the
-    // transaction's sender makes swap decorators treat the output as sent to a third party.
-    from = transactionSender,
-    to = null,
-    value = null,
-    input = input,
-    nonce = nonce,
-    gasPrice = gasPrice,
-    gasLimit = gasLimit,
-    gasUsed = gasUsed
-)

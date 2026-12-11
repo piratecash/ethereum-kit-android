@@ -65,8 +65,13 @@ class DecorationManager(
         return null
     }
 
-    suspend fun decorateTransactions(transactions: List<Transaction>): List<FullTransaction> {
-        val internalTransactionsMap: MutableMap<String, List<InternalTransaction>> = getInternalTransactionsMap(transactions).toMutableMap()
+    /** [internalTransactions] stand in for the stored ones when the caller is about to replace those. */
+    suspend fun decorateTransactions(
+        transactions: List<Transaction>,
+        internalTransactions: List<InternalTransaction>? = null
+    ): List<FullTransaction> {
+        val internalTransactionsMap: MutableMap<String, List<InternalTransaction>> =
+            getInternalTransactionsMap(transactions, internalTransactions).toMutableMap()
         val eventInstancesMap: MutableMap<String, List<ContractEventInstance>> = mutableMapOf()
 
         for (decorator in eventDecorators) {
@@ -121,8 +126,11 @@ class DecorationManager(
         return AccountDelegation(delegate, isActive = delegate == currentAddress && !delegate.isZero)
     }
 
-    private suspend fun getInternalTransactionsMap(transactions: List<Transaction>): Map<String, List<InternalTransaction>> {
-        val internalTransactions: List<InternalTransaction> = if (transactions.size > 100) {
+    private suspend fun getInternalTransactionsMap(
+        transactions: List<Transaction>,
+        provided: List<InternalTransaction>?
+    ): Map<String, List<InternalTransaction>> {
+        val internalTransactions: List<InternalTransaction> = provided ?: if (transactions.size > 100) {
             storage.getInternalTransactions()
         } else {
             val hashes = transactions.map { it.hash }

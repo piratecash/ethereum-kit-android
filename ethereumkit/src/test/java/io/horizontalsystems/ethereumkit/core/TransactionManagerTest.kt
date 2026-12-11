@@ -96,6 +96,11 @@ class TransactionManagerTest {
         /** Suspends after the rows are read, as a Room read answers later with a snapshot. */
         var afterNextTransactionsRead: (suspend () -> Unit)? = null
 
+        override suspend fun <R> inTransaction(block: suspend () -> R): R = error("unused")
+        override suspend fun getOldestBlockNumber(): Long? = error("unused")
+        override suspend fun deleteInternalTransactions(hashes: List<ByteArray>) = error("unused")
+        override suspend fun getTagNames(hash: ByteArray): List<String> = error("unused")
+        override suspend fun deleteTags(hashes: List<ByteArray>) = error("unused")
         override suspend fun getTransactions(hashes: List<ByteArray>): List<Transaction> {
             val snapshot = hashes.mapNotNull { rows[it.toHexString()]?.detached() }
             afterNextTransactionsRead?.also { afterNextTransactionsRead = null }?.invoke()

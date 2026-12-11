@@ -244,6 +244,11 @@ class TransactionSyncManagerTest {
     private class FakeTransactionStorage : ITransactionStorage {
         private val transactions = mutableListOf<Transaction>()
 
+        override suspend fun <R> inTransaction(block: suspend () -> R): R = error("unused")
+        override suspend fun getOldestBlockNumber(): Long? = error("unused")
+        override suspend fun deleteInternalTransactions(hashes: List<ByteArray>) = error("unused")
+        override suspend fun getTagNames(hash: ByteArray): List<String> = error("unused")
+        override suspend fun deleteTags(hashes: List<ByteArray>) = error("unused")
         override suspend fun getTransactions(hashes: List<ByteArray>): List<Transaction> =
             transactions.filter { transaction ->
                 hashes.any { it.contentEquals(transaction.hash) }

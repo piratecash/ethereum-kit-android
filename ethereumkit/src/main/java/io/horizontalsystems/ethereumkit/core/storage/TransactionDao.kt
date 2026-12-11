@@ -13,6 +13,9 @@ interface TransactionDao {
     @Query("SELECT * FROM `InternalTransaction` ORDER BY blockNumber DESC LIMIT 1")
     suspend fun getLastInternalTransaction() : InternalTransaction?
 
+    @Query("SELECT MIN(blockNumber) FROM `Transaction`")
+    suspend fun getOldestBlockNumber(): Long?
+
     @Query("SELECT * FROM `Transaction` WHERE hash IN (:hashes)")
     suspend fun getTransactions(hashes: List<ByteArray>): List<Transaction>
 
@@ -49,5 +52,8 @@ interface TransactionDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertInternalTransactions(internalTransactions: List<InternalTransaction>)
+
+    @Query("DELETE FROM `InternalTransaction` WHERE hash IN (:hashes)")
+    suspend fun deleteInternalTransactions(hashes: List<ByteArray>)
 
 }

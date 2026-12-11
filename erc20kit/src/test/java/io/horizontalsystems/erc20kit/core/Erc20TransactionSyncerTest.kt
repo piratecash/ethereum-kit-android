@@ -16,6 +16,7 @@ import io.horizontalsystems.ethereumkit.models.ProviderTransaction
 import io.mockk.coEvery
 import io.mockk.mockk
 import io.reactivex.Single
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -335,6 +336,15 @@ private class FakeTransactionProvider : ITransactionProvider {
 
     override fun getEip1155Transactions(startBlock: Long) =
         Single.just(emptyList<ProviderEip1155Transaction>())
+
+    override fun getTransactionPages(startBlock: Long, endBlock: Long, requiredHash: ByteArray?) =
+        emptyFlow<List<ProviderTransaction>>()
+
+    override fun getInternalTransactionPages(startBlock: Long, endBlock: Long, requiredHash: ByteArray?) =
+        emptyFlow<List<ProviderInternalTransaction>>()
+
+    override fun getTokenTransactionPages(startBlock: Long, endBlock: Long, requiredHash: ByteArray?) =
+        emptyFlow<List<ProviderTokenTransaction>>()
 }
 
 internal class FakeEip20Storage(
@@ -360,6 +370,7 @@ internal class FakeEip20Storage(
     }
     override suspend fun getEvents(): List<Eip20Event> = savedEvents
     override suspend fun getEventsByHashes(hashes: List<ByteArray>): List<Eip20Event> = emptyList()
+    override suspend fun replaceEventsByHashes(hashes: List<ByteArray>, events: List<Eip20Event>) = error("unused")
     override suspend fun deleteZeroValueDuplicate(
         hash: ByteArray, contractAddress: Address, from: Address, to: Address
     ) {}

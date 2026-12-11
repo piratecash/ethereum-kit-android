@@ -25,6 +25,7 @@ import io.horizontalsystems.ethereumkit.models.Transaction
 import io.horizontalsystems.ethereumkit.models.TransactionLog
 import io.horizontalsystems.ethereumkit.models.TransactionTag
 import io.reactivex.Single
+import kotlinx.coroutines.flow.Flow
 import java.math.BigInteger
 
 
@@ -72,8 +73,12 @@ interface IBlockchainListener {
 }
 
 interface ITransactionStorage {
+    /** Runs [block] in one database transaction: every write made inside is rolled back if it throws. */
+    suspend fun <R> inTransaction(block: suspend () -> R): R
+
     suspend fun getTransactions(hashes: List<ByteArray>): List<Transaction>
     suspend fun getTransaction(hash: ByteArray): Transaction?
+    suspend fun getOldestBlockNumber(): Long?
     suspend fun getTransactionsBefore(
         tags: List<List<String>>,
         hash: ByteArray?,
@@ -93,8 +98,11 @@ interface ITransactionStorage {
     suspend fun getInternalTransactions(): List<InternalTransaction>
     suspend fun getInternalTransactionsByHashes(hashes: List<ByteArray>): List<InternalTransaction>
     suspend fun saveInternalTransactions(internalTransactions: List<InternalTransaction>)
+    suspend fun deleteInternalTransactions(hashes: List<ByteArray>)
 
     suspend fun saveTags(tags: List<TransactionTag>)
+    suspend fun getTagNames(hash: ByteArray): List<String>
+    suspend fun deleteTags(hashes: List<ByteArray>)
     suspend fun getDistinctTokenContractAddresses(): List<String>
 
     suspend fun getTransactionsAfter(hash: ByteArray?): List<Transaction>
@@ -119,6 +127,8 @@ interface IEip20Storage {
     suspend fun saveIfAbsent(events: List<Eip20Event>)
     suspend fun getEvents(): List<Eip20Event>
     suspend fun getEventsByHashes(hashes: List<ByteArray>): List<Eip20Event>
+    /** Drops every stored event of [hashes] and stores [events] instead, atomically. */
+    suspend fun replaceEventsByHashes(hashes: List<ByteArray>, events: List<Eip20Event>)
     suspend fun deleteZeroValueDuplicate(hash: ByteArray, contractAddress: Address, from: Address, to: Address)
     suspend fun getLastScannedBlock(): Long?
     suspend fun getHistoricalMinScannedBlock(): Long?
@@ -180,6 +190,21 @@ interface ITransactionProvider {
     fun getTokenTransactions(startBlock: Long): Single<List<ProviderTokenTransaction>>
     fun getEip721Transactions(startBlock: Long): Single<List<ProviderEip721Transaction>>
     fun getEip1155Transactions(startBlock: Long): Single<List<ProviderEip1155Transaction>>
+
+    /**
+     * Walks the list between the inclusive bounds from the newest block down, one page in memory. A page never
+     * splits a block, and a transaction with an unreadable row is left out of it entirely. A block too large for
+     * one page is skipped.
+     *
+     * With [requiredHash] the walk fails instead of leaving that transaction out or skipping a block.
+     */
+    fun getTransactionPages(startBlock: Long, endBlock: Long, requiredHash: ByteArray? = null): Flow<List<ProviderTransaction>>
+
+    /** Pages as in [getTransactionPages]; contract creations, which have no recipient, are left out. */
+    fun getInternalTransactionPages(startBlock: Long, endBlock: Long, requiredHash: ByteArray? = null): Flow<List<ProviderInternalTransaction>>
+
+    /** Pages as in [getTransactionPages]. */
+    fun getTokenTransactionPages(startBlock: Long, endBlock: Long, requiredHash: ByteArray? = null): Flow<List<ProviderTokenTransaction>>
 }
 
 interface TokenTransactionProvider {

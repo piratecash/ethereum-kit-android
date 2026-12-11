@@ -8,6 +8,10 @@ import io.horizontalsystems.ethereumkit.models.ProviderInternalTransaction
 import io.horizontalsystems.ethereumkit.models.ProviderTokenTransaction
 import io.horizontalsystems.ethereumkit.models.ProviderTransaction
 import io.reactivex.Single
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.onCompletion
 import java.time.Instant
 
 /**
@@ -55,20 +59,64 @@ class FallbackTransactionProvider(
     override fun getEip1155Transactions(startBlock: Long): Single<List<ProviderEip1155Transaction>> =
         firstSuccessful { it.getEip1155Transactions(startBlock) }
 
+    override fun getTransactionPages(startBlock: Long, endBlock: Long, requiredHash: ByteArray?): Flow<List<ProviderTransaction>> =
+        firstSuccessfulWalk { it.getTransactionPages(startBlock, endBlock, requiredHash) }
+
+    override fun getInternalTransactionPages(startBlock: Long, endBlock: Long, requiredHash: ByteArray?): Flow<List<ProviderInternalTransaction>> =
+        firstSuccessfulWalk { it.getInternalTransactionPages(startBlock, endBlock, requiredHash) }
+
+    override fun getTokenTransactionPages(startBlock: Long, endBlock: Long, requiredHash: ByteArray?): Flow<List<ProviderTokenTransaction>> =
+        firstSuccessfulWalk { it.getTokenTransactionPages(startBlock, endBlock, requiredHash) }
+
+    /**
+     * The next source walks the list from the start, so pages of explorers with different coverage are never joined.
+     * `catch` sees only the walk itself: a collector that fails to store a page does not blame the explorer.
+     */
+    private fun <T> firstSuccessfulWalk(walk: (ITransactionProvider) -> Flow<T>): Flow<T> =
+        sources.indices.drop(1)
+            .fold(attemptWalk(sources.first(), walk)) { chain, index ->
+                chain.catch { error ->
+                    logSwitch(index, error)
+                    emitAll(attemptWalk(sources[index], walk))
+                }
+            }
+            .catch { error ->
+                logAllFailed(error)
+                throw error
+            }
+
+    private fun <T> attemptWalk(source: Source, walk: (ITransactionProvider) -> Flow<T>): Flow<T> =
+        walk(source.provider)
+            .onCompletion { error -> if (error == null) lastSuccessfulHost = source.host }
+            .catch { error ->
+                recordFailure(source, error)
+                throw error
+            }
+
     private fun <T> firstSuccessful(call: (ITransactionProvider) -> Single<T>): Single<T> =
         sources.indices.drop(1)
             .fold(attempt(sources.first(), call)) { chain, index ->
                 chain.onErrorResumeNext { error: Throwable ->
-                    log.w { "${sources[index - 1].host} failed (${error.describe()}), switching to ${sources[index].host}" }
+                    logSwitch(index, error)
                     attempt(sources[index], call)
                 }
             }
-            .doOnError { log.w { "all transaction sources failed (${it.describe()})" } }
+            .doOnError(::logAllFailed)
 
     private fun <T> attempt(source: Source, call: (ITransactionProvider) -> Single<T>): Single<T> =
         call(source.provider)
             .doOnSuccess { lastSuccessfulHost = source.host }
-            .doOnError { lastError = "${Instant.now()} ${source.host} ${it.describe()}" }
+            .doOnError { recordFailure(source, it) }
+
+    private fun logSwitch(index: Int, error: Throwable) =
+        log.w { "${sources[index - 1].host} failed (${error.describe()}), switching to ${sources[index].host}" }
+
+    private fun logAllFailed(error: Throwable) =
+        log.w { "all transaction sources failed (${error.describe()})" }
+
+    private fun recordFailure(source: Source, error: Throwable) {
+        lastError = "${Instant.now()} ${source.host} ${error.describe()}"
+    }
 
     // Only the error class, except the key-free refusal text of InvalidApiKey: any other message
     // (OkHttp, ResponseError) can carry the full URL, and that carries the API key.

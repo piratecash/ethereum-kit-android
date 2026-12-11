@@ -5,7 +5,6 @@ import io.horizontalsystems.ethereumkit.core.ITransactionStorage
 import io.horizontalsystems.ethereumkit.core.ITransactionSyncer
 import io.horizontalsystems.ethereumkit.core.rxIoDispatcher
 import io.horizontalsystems.ethereumkit.core.toHexString
-import io.horizontalsystems.ethereumkit.models.InternalTransaction
 import io.horizontalsystems.ethereumkit.models.ProviderInternalTransaction
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.reactivex.Single
@@ -19,18 +18,7 @@ class InternalTransactionSyncer(
     private suspend fun handle(transactions: List<ProviderInternalTransaction>) {
         if (transactions.isEmpty()) return
 
-        val internalTransactions = transactions.map { tx ->
-            InternalTransaction(
-                hash = tx.hash,
-                traceId = tx.traceId,
-                blockNumber = tx.blockNumber,
-                from = tx.from,
-                to = tx.to,
-                value = tx.value
-            )
-        }
-
-        storage.saveInternalTransactions(internalTransactions)
+        storage.saveInternalTransactions(transactions.map { it.internalTransaction() })
     }
 
     // Only the checkpoint block can overlap with storage: the request starts at it (inclusive),
@@ -65,15 +53,7 @@ class InternalTransactionSyncer(
                     }
                 }
                 .map { unseenTransactions ->
-                    val array = unseenTransactions.map { transaction ->
-                        Transaction(
-                                hash = transaction.hash,
-                                timestamp = transaction.timestamp,
-                                isFailed = false,
-                                blockNumber = transaction.blockNumber,
-                        )
-                    }
-                    Pair(array, initial)
+                    Pair(unseenTransactions.map { it.ethereumTransaction() }, initial)
                 }
                 .onErrorReturnItem(Pair(listOf(), initial))
     }

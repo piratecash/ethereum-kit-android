@@ -27,7 +27,7 @@ class EtherscanService(
     apiKeys: List<String>,
     private val chainId: Int,
     eventListenerFactory: EventListener.Factory? = null,
-    private val listPageSize: Int = TransactionSource.DEFAULT_LIST_PAGE_SIZE,
+    val listPageSize: Int = TransactionSource.DEFAULT_LIST_PAGE_SIZE,
 ) {
     private val apiKeys = apiKeys.filter { it.isNotBlank() }
     private val apiKeyIndex =
@@ -98,11 +98,12 @@ class EtherscanService(
         }
     }
 
-    fun getTransactionList(address: Address, startBlock: Long): Single<EtherscanResponse> {
+    fun getTransactionList(address: Address, startBlock: Long, endBlock: Long? = null): Single<EtherscanResponse> {
         return service.accountApi(
             action = "txlist",
             address = address.hex,
             startBlock = startBlock,
+            endBlock = endBlock,
             page = LIST_PAGE,
             offset = listPageSize,
         ).map {
@@ -110,12 +111,18 @@ class EtherscanService(
         }.retryInCaseErrorWithLogging("getTransactionList")
     }
 
-    fun getInternalTransactionList(address: Address, startBlock: Long): Single<EtherscanResponse> {
+    fun getInternalTransactionList(
+        address: Address,
+        startBlock: Long,
+        endBlock: Long? = null,
+        sort: String = "asc"
+    ): Single<EtherscanResponse> {
         return service.accountApi(
             action = "txlistinternal",
             address = address.hex,
             startBlock = startBlock,
-            sort = "asc",
+            endBlock = endBlock,
+            sort = sort,
             page = LIST_PAGE,
             offset = listPageSize,
         ).map {
@@ -123,11 +130,12 @@ class EtherscanService(
         }.retryInCaseErrorWithLogging("getInternalTransactionList")
     }
 
-    fun getTokenTransactions(address: Address, startBlock: Long): Single<EtherscanResponse> {
+    fun getTokenTransactions(address: Address, startBlock: Long, endBlock: Long? = null): Single<EtherscanResponse> {
         return service.accountApi(
             action = "tokentx",
             address = address.hex,
             startBlock = startBlock,
+            endBlock = endBlock,
             page = LIST_PAGE,
             offset = listPageSize,
         ).map {

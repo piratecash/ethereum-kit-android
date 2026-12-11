@@ -156,6 +156,11 @@ class InternalTransactionSyncerTest {
             }
         }
 
+        override suspend fun <R> inTransaction(block: suspend () -> R): R = error("unused")
+        override suspend fun getOldestBlockNumber(): Long? = error("unused")
+        override suspend fun deleteInternalTransactions(hashes: List<ByteArray>) = error("unused")
+        override suspend fun getTagNames(hash: ByteArray): List<String> = error("unused")
+        override suspend fun deleteTags(hashes: List<ByteArray>) = error("unused")
         override suspend fun getTransactions(hashes: List<ByteArray>) = error("unused")
         override suspend fun getTransaction(hash: ByteArray) = error("unused")
         override suspend fun getTransactionsBefore(

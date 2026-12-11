@@ -34,6 +34,7 @@ import io.horizontalsystems.ethereumkit.models.FullTransaction
 import io.horizontalsystems.ethereumkit.models.GasPrice
 import io.horizontalsystems.ethereumkit.models.RawTransaction
 import io.horizontalsystems.ethereumkit.models.RawTransactionBroadcastResult
+import io.horizontalsystems.ethereumkit.models.RescannedTransaction
 import io.horizontalsystems.ethereumkit.models.RpcSource
 import io.horizontalsystems.ethereumkit.models.Signature
 import io.horizontalsystems.ethereumkit.models.SignedRawTransaction
@@ -71,6 +72,7 @@ import io.reactivex.disposables.Disposable
 import io.reactivex.disposables.SerialDisposable
 import io.reactivex.schedulers.Schedulers
 import io.reactivex.subjects.PublishSubject
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.rx2.rxMaybe
@@ -114,6 +116,7 @@ class EthereumKit(
     scanHistoricalEip20Requested: Boolean,
     val transactionSyncSourceStorage: TransactionSyncSourceStorage,
     private val rawTransactionBroadcaster: RawTransactionBroadcaster,
+    private val transactionRescanner: TransactionRescanner,
     lastScannedBlock: Long?,
     private val state: EthereumKitState = EthereumKitState(),
     val eventListenerFactory: EventListener.Factory? = null,
@@ -323,6 +326,14 @@ class EthereumKit(
     val allTransactionsFlowable: Flowable<Pair<List<FullTransaction>, Boolean>>
         get() = transactionManager.fullTransactionsAsync
 
+    /**
+     * Emits after every [rescanHistory] or [rescanTransaction] that may have written something, a failed one
+     * included. The transaction flowables stay silent about rescans, so anything showing history has to be read
+     * again on it.
+     */
+    val rescannedFlow: Flow<Unit>
+        get() = transactionRescanner.rescannedFlow
+
     fun start() {
         if (!started.compareAndSet(false, true))
             return
@@ -424,6 +435,19 @@ class EthereumKit(
     suspend fun getFullTransactions(hashes: List<ByteArray>): List<FullTransaction> {
         return transactionManager.getFullTransactions(hashes)
     }
+
+    /**
+     * Downloads the already synced part of the history again and replaces the stored data with it. Newer and
+     * older transactions are left to ordinary sync. Throws when the explorers fail; what was loaded by then stays.
+     */
+    suspend fun rescanHistory() = transactionRescanner.rescanHistory()
+
+    /**
+     * Re-reads one stored transaction from the node and the explorers; null when the wallet does not store [hash].
+     * Throws and leaves the stored data alone when the transaction is stored as pending, the node has no receipt
+     * yet, the explorers do not list the transaction or its data is incomplete.
+     */
+    suspend fun rescanTransaction(hash: ByteArray): RescannedTransaction? = transactionRescanner.rescanTransaction(hash)
 
     fun getFullTransactionSingle(hash: ByteArray): Single<FullTransaction> {
         return transactionManager.getFullTransactionSingle(hash)
@@ -971,6 +995,14 @@ class EthereumKit(
                 DelegationSyncer(transactionStorage, blockchain, transactionManager, accountDelegationState, address, chain.id, log)
             )
             val rawTransactionBroadcaster = RawTransactionBroadcaster(blockchain, transactionStorage, logger = log)
+            val transactionRescanner = TransactionRescanner(
+                blockchain,
+                transactionProvider,
+                transactionManager,
+                transactionStorage,
+                transactionSyncerStateStorage,
+                erc20Storage
+            )
 
             val nonceProvider = NonceProvider()
             nonceProvider.addProvider(blockchain)
@@ -993,6 +1025,7 @@ class EthereumKit(
                 scanHistoricalEip20,
                 transactionSyncSourceStorage,
                 rawTransactionBroadcaster,
+                transactionRescanner,
                 lastScannedBlock,
                 state,
                 eventListenerFactory,
