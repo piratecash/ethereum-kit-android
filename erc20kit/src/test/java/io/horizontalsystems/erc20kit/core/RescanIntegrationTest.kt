@@ -61,6 +61,8 @@ class RescanIntegrationTest {
 
     @Before
     fun setUp() {
+        // Registers the Keccak digest, as the app does. Robolectric on Linux resets the providers before every test.
+        EthereumKit.init()
         Logger.setLogWriters(emptyList())
     }
 
@@ -111,11 +113,4 @@ class RescanIntegrationTest {
 
     private fun event(hash: ByteArray, from: Address = transferSenderAddress, to: Address = userAddress, value: Long = 1) =
         Eip20Event(hash, 100L, tokenContractAddress, from, to, BigInteger.valueOf(value), "Test", "TST", 18)
-
-    companion object {
-        init {
-            // Registers the Keccak digest that event signatures need, as the app does.
-            EthereumKit.init()
-        }
-    }
 }

@@ -80,6 +80,8 @@ class TransactionRescannerTest {
     @Before
     fun setUp() {
         Logger.setLogWriters(emptyList())
+        // Registers the Keccak digest, as the app does. Robolectric on Linux resets the providers before every test.
+        EthereumKit.init()
     }
 
     @After
@@ -934,11 +936,6 @@ class TransactionRescannerTest {
     )
 
     private companion object {
-        init {
-            // Registers the Keccak digest that event signatures need, as the app does.
-            EthereumKit.init()
-        }
-
         const val PAGE_SIZE = 3
         const val TIMESTAMP = 1_000L
         const val GAS_LIMIT = 60_000L
