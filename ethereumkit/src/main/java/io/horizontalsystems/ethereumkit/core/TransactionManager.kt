@@ -4,13 +4,24 @@ import io.horizontalsystems.ethereumkit.decorations.DecorationManager
 import io.horizontalsystems.ethereumkit.models.Address
 import io.horizontalsystems.ethereumkit.models.FullRpcTransaction
 import io.horizontalsystems.ethereumkit.models.FullTransaction
+import io.horizontalsystems.ethereumkit.models.InternalTransaction
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.horizontalsystems.ethereumkit.models.TransactionData
+import io.horizontalsystems.ethereumkit.models.TransactionReplacement
 import io.horizontalsystems.ethereumkit.models.TransactionTag
+import io.horizontalsystems.ethereumkit.models.mergedWith
+import io.horizontalsystems.ethereumkit.models.transfers
 import io.reactivex.BackpressureStrategy
 import io.reactivex.Flowable
 import io.reactivex.Single
 import io.reactivex.subjects.PublishSubject
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.rx2.rxSingle
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.math.BigInteger
 
 class TransactionManager(
@@ -21,6 +32,7 @@ class TransactionManager(
     private val provider: ITransactionProvider
 ) {
 
+    private val handleMutex = Mutex()
     private val fullTransactionsSubject = PublishSubject.create<Pair<List<FullTransaction>, Boolean>>()
     private val fullTransactionsWithTagsSubject = PublishSubject.create<List<TransactionWithTags>>()
 
@@ -41,19 +53,29 @@ class TransactionManager(
             .filter { it.isNotEmpty() }
     }
 
-    fun getFullTransactionsAsync(tags: List<List<String>>, fromHash: ByteArray? = null, limit: Int? = null): Single<List<FullTransaction>> =
-        storage.getTransactionsBeforeAsync(tags, fromHash, limit)
-            .map { transactions ->
-                decorationManager.decorateTransactions(transactions)
-            }
+    fun getFullTransactionsAsync(
+        tags: List<List<String>>,
+        fromHash: ByteArray? = null,
+        limit: Int? = null,
+        sinceTimestamp: Long? = null,
+        untilTimestamp: Long? = null
+    ): Single<List<FullTransaction>> =
+        rxSingle(rxIoDispatcher) {
+            decorationManager.decorateTransactions(
+                storage.getTransactionsBefore(tags, fromHash, limit, sinceTimestamp, untilTimestamp)
+            )
+        }
 
-    fun getPendingFullTransactions(tags: List<List<String>>): List<FullTransaction> =
+    suspend fun getOldestTransactionTimestamp(tags: List<List<String>>): Long? =
+        storage.getOldestTransactionTimestamp(tags)
+
+    suspend fun getPendingFullTransactions(tags: List<List<String>>): List<FullTransaction> =
         decorationManager.decorateTransactions(storage.getPendingTransactions(tags))
 
-    fun getFullTransactions(hashes: List<ByteArray>): List<FullTransaction> =
+    suspend fun getFullTransactions(hashes: List<ByteArray>): List<FullTransaction> =
         decorationManager.decorateTransactions(storage.getTransactions(hashes))
 
-    fun getDistinctTokenContractAddresses(): List<String> {
+    suspend fun getDistinctTokenContractAddresses(): List<String> {
         return storage.getDistinctTokenContractAddresses().map {
             it
                 .replace("_outgoing", "")
@@ -61,57 +83,40 @@ class TransactionManager(
         }
     }
 
-    private fun save(transactions: List<Transaction>) {
-        val existingTransactions = storage.getTransactions(hashes = transactions.map { it.hash }).associateBy { it.hashString }
+    private suspend fun storedByHash(transactions: List<Transaction>): Map<String, Transaction> =
+        storage.getTransactions(hashes = transactions.map { it.hash }).associateBy { it.hashString }
 
-        val mergedTransactions = transactions.map { newTx ->
-            val existingTx = existingTransactions[newTx.hashString]
+    private suspend fun save(transactions: List<Transaction>) {
+        val existingTransactions = storedByHash(transactions)
 
-            if (existingTx != null) {
-                Transaction(
-                    hash = existingTx.hash,
-                    timestamp = newTx.timestamp,
-                    isFailed = existingTx.isFailed || newTx.isFailed,
-
-                    blockNumber = newTx.blockNumber ?: existingTx.blockNumber,
-                    transactionIndex = newTx.transactionIndex ?: existingTx.transactionIndex,
-                    from = newTx.from ?: existingTx.from,
-                    to = newTx.to ?: existingTx.to,
-                    value = newTx.value ?: existingTx.value,
-                    input = newTx.input ?: existingTx.input,
-                    nonce = newTx.nonce ?: existingTx.nonce,
-                    gasPrice = newTx.gasPrice ?: existingTx.gasPrice,
-                    maxFeePerGas = newTx.maxFeePerGas ?: existingTx.maxFeePerGas,
-                    maxPriorityFeePerGas = newTx.maxPriorityFeePerGas ?: existingTx.maxPriorityFeePerGas,
-                    gasLimit = newTx.gasLimit ?: existingTx.gasLimit,
-                    gasUsed = newTx.gasUsed ?: existingTx.gasUsed,
-
-                    replacedWith = newTx.replacedWith ?: existingTx.replacedWith
-                )
-            } else {
-                newTx
-            }
-        }
-
-        storage.save(mergedTransactions)
+        storage.save(transactions.map { newTx -> existingTransactions[newTx.hashString]?.mergedWith(newTx) ?: newTx })
     }
 
-    fun handle(transactions: List<Transaction>, initial: Boolean = false): List<FullTransaction> {
+    // Not cancellable: a disposed caller must not leave transactions saved without their tags.
+    // Locked: save() reads, merges and replaces rows, so concurrent writers would overwrite each other's fields.
+    suspend fun handle(transactions: List<Transaction>, initial: Boolean = false): List<FullTransaction> =
+        withContext(NonCancellable) { handleMutex.withLock { handleLocked(transactions, initial) } }
+
+    private suspend fun handleLocked(transactions: List<Transaction>, initial: Boolean): List<FullTransaction> {
         if (transactions.isEmpty()) return listOf()
 
         save(transactions)
         val failedTransactions = failPendingTransactions()
-        val fullTransactions = decorationManager.decorateTransactions(transactions + failedTransactions)
+
+        // Fetch merged transactions from storage to ensure complete data for decoration.
+        // This fixes an issue where partial transactions (e.g., from Erc20TransactionSyncer with to=null)
+        // would fail decoration even though storage had complete data.
+        val allHashes = (transactions + failedTransactions).map { it.hash }
+        val mergedTransactions = storage.getTransactions(allHashes)
+        val fullTransactions = decorationManager.decorateTransactions(mergedTransactions)
 
         val transactionWithTags = mutableListOf<TransactionWithTags>()
         val allTags = mutableListOf<TransactionTag>()
 
         fullTransactions.forEach { fullTransaction ->
             val tags = fullTransaction.decoration.tags()
-            val transactionHash = fullTransaction.transaction.hash
-            val transactionTags = tags.map { TransactionTag(it, transactionHash) }
 
-            allTags.addAll(transactionTags)
+            allTags.addAll(fullTransaction.tagRows(tags))
             transactionWithTags.add(TransactionWithTags(fullTransaction, tags))
         }
 
@@ -122,6 +127,60 @@ class TransactionManager(
 
         return fullTransactions
     }
+
+    /**
+     * Rewrites stored transactions with what explorer lists say about them, one [TransactionReplacement] per hash.
+     * Unlike [handle] it publishes nothing to the flowables.
+     */
+    internal suspend fun replace(replacements: List<TransactionReplacement>, eip20Storage: IEip20Storage) {
+        replacements.chunked(REPLACE_BATCH).forEach { batch ->
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) { handleMutex.withLock { replaceLocked(batch, eip20Storage) } }
+        }
+    }
+
+    // The events live in their own database, so a failure between the two steps is repaired by the next rescan.
+    private suspend fun replaceLocked(replacements: List<TransactionReplacement>, eip20Storage: IEip20Storage) {
+        val withEvents = replacements.filter { it.events != null }
+        if (withEvents.isNotEmpty()) {
+            eip20Storage.replaceEventsByHashes(withEvents.map { it.hash }, withEvents.flatMap { it.events.orEmpty() })
+        }
+
+        val hashes = replacements.map { it.hash }
+        val existingTransactions = storedByHash(replacements.map { it.transaction })
+        val transactions = replacements.map { it.appliedTo(existingTransactions[it.transaction.hashString]) }
+
+        val storedInternals = storage.getInternalTransactionsByHashes(hashes)
+        val changed = replacements.withChangedInternals(storedInternals)
+        val changedHashes = changed.map { it.transaction.hashString }.toSet()
+        val newInternals = changed.flatMap { it.internalTransactions.orEmpty() }.distinct()
+
+        // Decorators read databases of their own, which Room on Android cannot do inside a transaction of this one.
+        val fullTransactions = decorationManager.decorateTransactions(
+            transactions,
+            storedInternals.filter { it.hashString !in changedHashes } + newInternals
+        )
+
+        storage.inTransaction {
+            storage.deleteInternalTransactions(changed.map { it.hash })
+            storage.saveInternalTransactions(newInternals)
+            storage.save(transactions)
+            storage.deleteTags(hashes)
+            storage.saveTags(fullTransactions.flatMap { it.tagRows(it.decoration.tags()) })
+        }
+    }
+
+    // Explorers number traces differently: rewriting an unchanged set under new ids would make ordinary
+    // sync add the same transfers of its checkpoint block once more.
+    private fun List<TransactionReplacement>.withChangedInternals(stored: List<InternalTransaction>): List<TransactionReplacement> {
+        val storedByHash = stored.groupBy { it.hashString }
+        return filter {
+            it.internalTransactions != null &&
+                it.internalTransactions.transfers() != storedByHash[it.transaction.hashString].orEmpty().transfers()
+        }
+    }
+
+    private fun FullTransaction.tagRows(names: List<String>) = names.map { TransactionTag(it, transaction.hash) }
 
     fun etherTransferTransactionData(address: Address, value: BigInteger): TransactionData {
         return TransactionData(address, value, byteArrayOf())
@@ -143,16 +202,17 @@ class TransactionManager(
                 }
             }
 
-        return fullRpcTransactionSingle.map { decorationManager.decorateFullRpcTransaction(it) }
+        return fullRpcTransactionSingle.flatMap { fullRpcTransaction ->
+            rxSingle(rxIoDispatcher) { decorationManager.decorateFullRpcTransaction(fullRpcTransaction) }
+        }
     }
 
     fun getFullTransactionsAfterSingle(fromHash: ByteArray? = null): Single<List<FullTransaction>> =
-        storage.getTransactionsAfterSingle(fromHash)
-            .map { transactions ->
-                decorationManager.decorateTransactions(transactions)
-            }
+        rxSingle(rxIoDispatcher) {
+            decorationManager.decorateTransactions(storage.getTransactionsAfter(fromHash))
+        }
 
-    private fun failPendingTransactions(): List<Transaction> {
+    private suspend fun failPendingTransactions(): List<Transaction> {
         val pendingTransactions = storage.getPendingTransactions()
 
         if (pendingTransactions.isEmpty()) return listOf()
@@ -162,7 +222,10 @@ class TransactionManager(
         val processedTransactions: MutableList<Transaction> = mutableListOf()
 
         for (nonPendingTransaction in nonPendingTransactions) {
-            val duplicateTransactions = pendingTransactions.filter { it.nonce == nonPendingTransaction.nonce }
+            // A transaction never replaces itself, even if the pending list went stale before this read.
+            val duplicateTransactions = pendingTransactions.filter {
+                it.nonce == nonPendingTransaction.nonce && !it.hash.contentEquals(nonPendingTransaction.hash)
+            }
             for (transaction in duplicateTransactions) {
                 transaction.isFailed = true
                 transaction.replacedWith = nonPendingTransaction.hash
@@ -178,5 +241,10 @@ class TransactionManager(
         val transaction: FullTransaction,
         val tags: List<String>
     )
+
+    private companion object {
+        // Decorators read by hash up to this many transactions and whole tables above it.
+        const val REPLACE_BATCH = 100
+    }
 
 }
