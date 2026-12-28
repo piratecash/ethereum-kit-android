@@ -23,11 +23,11 @@ kotlin {
                 implementation("com.google.code.gson:gson:2.9.0")
                 implementation("io.github.adraffy:ens-normalize:0.2.0")
 
-                val scarletVersion = "0.1.12"
-                implementation("com.tinder.scarlet:scarlet:$scarletVersion")
-                implementation("com.tinder.scarlet:websocket-okhttp:$scarletVersion")
-                implementation("com.tinder.scarlet:stream-adapter-rxjava2:$scarletVersion")
-                implementation("com.tinder.scarlet:message-adapter-gson:$scarletVersion")
+                val scarletVersion = "1.0.2"
+                implementation("com.walletconnect.Scarlet:scarlet:$scarletVersion")
+                implementation("com.walletconnect.Scarlet:websocket-okhttp:$scarletVersion")
+                implementation("com.walletconnect.Scarlet:stream-adapter-rxjava2:$scarletVersion")
+                implementation("com.walletconnect.Scarlet:message-adapter-gson:$scarletVersion")
 
                 implementation(libs.room.runtime)
                 implementation(libs.kotlinx.coroutines.core)
