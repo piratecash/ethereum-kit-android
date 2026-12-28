@@ -23,6 +23,7 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import io.horizontalsystems.ethereumkit.network.RedactedLoggingInterceptor
 import java.net.URI
+import java.util.concurrent.TimeUnit
 
 class NodeWebSocket(
     uri: URI,
@@ -69,6 +70,8 @@ class NodeWebSocket(
         val okHttpClient = OkHttpClient.Builder()
                 .addInterceptor(headersInterceptor)
                 .addInterceptor(loggingInterceptor)
+                // Without pings a connection lost with the network looks open forever.
+                .pingInterval(30, TimeUnit.SECONDS)
                 .apply { eventListenerFactory?.let { eventListenerFactory(it) } }
                 .build()
 
