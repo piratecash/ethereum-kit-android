@@ -23,25 +23,22 @@ class UniswapV3TransactionDecorator(private val wethAddress: Address) : ITransac
     ): TransactionDecoration? {
         if (from == null || to == null || value == null || contractMethod == null) return null
 
-        var tokenOutIsEther = false
-        var recipientOverride: Address? = null
-        var swapMethod = contractMethod
+        val methods = (contractMethod as? MulticallMethod)?.methods ?: listOf(contractMethod)
+        val swapMethod = methods.firstOrNull()?.takeIf { it.describesWholeSwap() } ?: return null
+        val payoutMethods = methods.drop(1)
+        if (payoutMethods.any { it !is UnwrapWETH9Method && it !is RefundETHMethod }) return null
+        if (payoutMethods.distinctBy { it::class }.size != payoutMethods.size) return null
 
-        if (contractMethod is MulticallMethod) {
-            val unwrapWETH9Method = contractMethod.methods.lastOrNull() as? UnwrapWETH9Method
-            swapMethod = contractMethod.methods.firstOrNull {
-                it is ExactInputSingleMethod ||
-                it is ExactInputMethod ||
-                it is ExactOutputSingleMethod ||
-                it is ExactOutputMethod
-            }
-            tokenOutIsEther = unwrapWETH9Method != null
-            recipientOverride = unwrapWETH9Method?.recipient
-        }
+        val unwrapMethod = payoutMethods.firstNotNullOfOrNull { it as? UnwrapWETH9Method }
+        return decoration(from, to, value, swapMethod, internalTransactions, eventInstances, unwrapMethod)
+    }
 
-        if (swapMethod == null) return null
-
-        return decoration(from, to, value, swapMethod, internalTransactions, eventInstances, tokenOutIsEther, recipientOverride)
+    private fun ContractMethod.describesWholeSwap(): Boolean = when (this) {
+        is ExactInputMethod -> SwapPath.hasOnlyCompleteHops(path)
+        is ExactOutputMethod -> SwapPath.hasOnlyCompleteHops(path)
+        // A swap stopped by the price limit delivers less than amountOut
+        is ExactOutputSingleMethod -> sqrtPriceLimitX96.signum() == 0
+        else -> true
     }
 
     private fun decoration(
@@ -51,8 +48,7 @@ class UniswapV3TransactionDecorator(private val wethAddress: Address) : ITransac
         contractMethod: ContractMethod,
         internalTransactions: List<InternalTransaction>,
         eventInstances: List<ContractEventInstance>,
-        tokenOutIsEther: Boolean,
-        recipientOverride: Address?
+        unwrapMethod: UnwrapWETH9Method?
     ) = when (contractMethod) {
         is ExactInputSingleMethod -> exactIn(
             from = from,
@@ -64,8 +60,8 @@ class UniswapV3TransactionDecorator(private val wethAddress: Address) : ITransac
             tokenOut = contractMethod.tokenOut,
             amountIn = contractMethod.amountIn,
             amountOutMinimum = contractMethod.amountOutMinimum,
-            recipient = recipientOverride ?: contractMethod.recipient,
-            tokenOutIsEther = tokenOutIsEther
+            swapRecipient = contractMethod.recipient,
+            unwrapMethod = unwrapMethod
         )
         is ExactInputMethod -> exactIn(
             from = from,
@@ -77,8 +73,8 @@ class UniswapV3TransactionDecorator(private val wethAddress: Address) : ITransac
             tokenOut = contractMethod.tokenOut,
             amountIn = contractMethod.amountIn,
             amountOutMinimum = contractMethod.amountOutMinimum,
-            recipient = recipientOverride ?: contractMethod.recipient,
-            tokenOutIsEther = tokenOutIsEther
+            swapRecipient = contractMethod.recipient,
+            unwrapMethod = unwrapMethod
         )
         is ExactOutputSingleMethod -> exactOut(
             from = from,
@@ -90,8 +86,8 @@ class UniswapV3TransactionDecorator(private val wethAddress: Address) : ITransac
             tokenOut = contractMethod.tokenOut,
             amountOut = contractMethod.amountOut,
             amountInMaximum = contractMethod.amountInMaximum,
-            recipient = recipientOverride ?: contractMethod.recipient,
-            tokenOutIsEther = tokenOutIsEther
+            swapRecipient = contractMethod.recipient,
+            unwrapMethod = unwrapMethod
         )
         is ExactOutputMethod -> exactOut(
             from = from,
@@ -103,8 +99,8 @@ class UniswapV3TransactionDecorator(private val wethAddress: Address) : ITransac
             tokenOut = contractMethod.tokenOut,
             amountOut = contractMethod.amountOut,
             amountInMaximum = contractMethod.amountInMaximum,
-            recipient = recipientOverride ?: contractMethod.recipient,
-            tokenOutIsEther = tokenOutIsEther
+            swapRecipient = contractMethod.recipient,
+            unwrapMethod = unwrapMethod
         )
         else -> null
     }
@@ -119,14 +115,11 @@ class UniswapV3TransactionDecorator(private val wethAddress: Address) : ITransac
         tokenOut: Address,
         amountOut: BigInteger,
         amountInMaximum: BigInteger,
-        recipient: Address,
-        tokenOutIsEther: Boolean,
-    ): SwapDecoration {
-        val swapType = when {
-            tokenOutIsEther -> SwapType.TokenToEth
-            value > BigInteger.ZERO && tokenIn == wethAddress -> SwapType.EthToToken
-            else -> SwapType.TokenToToken
-        }
+        swapRecipient: Address,
+        unwrapMethod: UnwrapWETH9Method?,
+    ): SwapDecoration? {
+        val recipient = finalRecipient(from, to, tokenOut, swapRecipient, unwrapMethod) ?: return null
+        val swapType = swapType(value, tokenIn, amountInMaximum, unwrapMethod) ?: return null
 
         when (swapType) {
             SwapType.EthToToken -> {
@@ -194,14 +187,11 @@ class UniswapV3TransactionDecorator(private val wethAddress: Address) : ITransac
         tokenOut: Address,
         amountIn: BigInteger,
         amountOutMinimum: BigInteger,
-        recipient: Address,
-        tokenOutIsEther: Boolean,
-    ): SwapDecoration {
-        val swapType = when {
-            tokenOutIsEther -> SwapType.TokenToEth
-            value > BigInteger.ZERO && tokenIn == wethAddress -> SwapType.EthToToken
-            else -> SwapType.TokenToToken
-        }
+        swapRecipient: Address,
+        unwrapMethod: UnwrapWETH9Method?,
+    ): SwapDecoration? {
+        val recipient = finalRecipient(from, to, tokenOut, swapRecipient, unwrapMethod) ?: return null
+        val swapType = swapType(value, tokenIn, amountIn, unwrapMethod) ?: return null
 
         when (swapType) {
             SwapType.EthToToken -> {
@@ -255,6 +245,35 @@ class UniswapV3TransactionDecorator(private val wethAddress: Address) : ITransac
                     null
                 )
             }
+        }
+    }
+
+    private fun swapType(
+        value: BigInteger,
+        tokenIn: Address,
+        amountInLimit: BigInteger,
+        unwrapMethod: UnwrapWETH9Method?
+    ): SwapType? = when {
+        // Attached below the limit, the router takes the input from the WETH allowance; above it, the rest is not swapped
+        value > BigInteger.ZERO && tokenIn == wethAddress ->
+            SwapType.EthToToken.takeIf { unwrapMethod == null && value == amountInLimit }
+        unwrapMethod != null -> SwapType.TokenToEth
+        else -> SwapType.TokenToToken
+    }
+
+    /** Null when the unwrap does not pay out this swap. */
+    private fun finalRecipient(
+        from: Address,
+        to: Address,
+        tokenOut: Address,
+        swapRecipient: Address,
+        unwrapMethod: UnwrapWETH9Method?
+    ): Address? {
+        val recipient = SwapRouter.paidAddress(swapRecipient, sender = from, contract = to)
+        return when {
+            unwrapMethod == null -> recipient
+            tokenOut == wethAddress && recipient == to -> unwrapMethod.recipient
+            else -> null
         }
     }
 

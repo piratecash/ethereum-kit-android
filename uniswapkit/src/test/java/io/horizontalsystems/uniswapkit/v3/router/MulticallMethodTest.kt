@@ -6,8 +6,11 @@ import io.horizontalsystems.ethereumkit.core.hexStringToByteArray
 import io.horizontalsystems.ethereumkit.core.toRawHexString
 import io.horizontalsystems.ethereumkit.crypto.InternalBouncyCastleProvider
 import io.horizontalsystems.ethereumkit.models.Address
+import io.horizontalsystems.uniswapkit.contract.SwapContractMethodFactories
+import io.horizontalsystems.uniswapkit.contract.SwapExactETHForTokensMethod
 import io.horizontalsystems.uniswapkit.v3.contract.UniswapV3ContractMethodFactories
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 import java.math.BigInteger
@@ -25,22 +28,48 @@ class MulticallMethodTest {
     }
 
     @Test
-    fun createMethodFromInput_realSwapRouterMulticall_decodesKnownInnerCalls() {
-        val method = UniswapV3ContractMethodFactories.createMethodFromInput(realInput) as MulticallMethod
-        val unwrap = method.methods.single() as UnwrapWETH9Method
+    fun createMethodFromInput_onlyKnownInnerCalls_decodesAll() {
+        val input = MulticallMethod(listOf(exactInput, RefundETHMethod(), unwrap)).encodedABI()
 
-        assertEquals(BigInteger("1651155089df9e", 16), unwrap.amountMinimum)
-        assertEquals(Address("0x61384196310fc3ccca28519de129d535b3d52381"), unwrap.recipient)
+        val methods = (UniswapV3ContractMethodFactories.createMethodFromInput(input) as MulticallMethod).methods
+
+        assertEquals(
+            listOf(ExactInputMethod::class, RefundETHMethod::class, UnwrapWETH9Method::class),
+            methods.map { it::class }
+        )
+        assertEquals(unwrap.amountMinimum, (methods[2] as UnwrapWETH9Method).amountMinimum)
+        assertEquals(unwrap.recipient, (methods[2] as UnwrapWETH9Method).recipient)
     }
 
     @Test
-    fun createMethodFromInput_nestedMulticall_skipsNestedElement() {
-        val unwrap = UnwrapWETH9Method(BigInteger.TEN, Address("0x0000000000000000000000000000000000000001"))
+    fun createMethodFromInput_realUnwrapCall_decodesArguments() {
+        val unwrapCall = realInput.copyOfRange(realInput.size - 96, realInput.size - 28)
+
+        val method = UniswapV3ContractMethodFactories.createMethodFromInput(unwrapCall) as UnwrapWETH9Method
+
+        assertEquals(BigInteger("1651155089df9e", 16), method.amountMinimum)
+        assertEquals(Address("0x61384196310fc3ccca28519de129d535b3d52381"), method.recipient)
+    }
+
+    @Test
+    fun createMethodFromInput_unknownInnerCall_returnsNull() {
+        assertNull(UniswapV3ContractMethodFactories.createMethodFromInput(realInput))
+    }
+
+    @Test
+    fun createMethodFromInput_nestedMulticall_returnsNull() {
         val input = MulticallMethod(listOf(unwrap, MulticallMethod(listOf(unwrap)))).encodedABI()
 
-        val method = UniswapV3ContractMethodFactories.createMethodFromInput(input) as MulticallMethod
+        assertNull(UniswapV3ContractMethodFactories.createMethodFromInput(input))
+    }
 
-        assertEquals(listOf(UnwrapWETH9Method::class), method.methods.map { it::class })
+    @Test
+    fun createMethodFromInput_exactInputStructOutsideData_returnsNull() {
+        val input = exactInput.encodedABI()
+        val broken = input.withWord(4, 0x1000.toBigInteger())
+
+        assertNull(UniswapV3ContractMethodFactories.createMethodFromInput(broken))
+        assertNull(UniswapV3ContractMethodFactories.createMethodFromInput(multicallOf(broken)))
     }
 
     @Test
@@ -61,6 +90,28 @@ class MulticallMethodTest {
         }
     }
 
+    @Test
+    fun createMethodFromInput_malformedV2SwapPath_returnsNull() {
+        val valid = SwapExactETHForTokensMethod(BigInteger.ONE, List(2) { unwrap.recipient }, unwrap.recipient, BigInteger.TEN)
+            .encodedABI()
+        val pathOffset = 4 + 32
+        val pathSize = 4 + 4 * 32
+        val cases = mapOf(
+            "offset outside data" to valid.withWord(pathOffset, 0x1000.toBigInteger()),
+            "offset 2^32 above the valid one" to valid.withWord(pathOffset, BigInteger.ONE.shiftLeft(32) + 0x80.toBigInteger()),
+            "size above data" to valid.withWord(pathSize, 3.toBigInteger()),
+        )
+
+        assertNotNull(SwapContractMethodFactories.createMethodFromInput(valid))
+        cases.forEach { (name, input) -> assertNull(name, SwapContractMethodFactories.createMethodFromInput(input)) }
+    }
+
+    private fun ByteArray.withWord(position: Int, value: BigInteger) =
+        copyOf(position) + word(value) + copyOfRange(position + 32, size)
+
+    private fun multicallOf(element: ByteArray) =
+        multicall(word(0x20) + word(1) + word(0x20) + word(element.size) + element)
+
     private fun multicall(arguments: ByteArray) = "ac9650d8".hexStringToByteArray() + arguments
 
     private fun word(value: Int) = word(value.toBigInteger())
@@ -72,6 +123,9 @@ class MulticallMethodTest {
         init {
             Security.addProvider(InternalBouncyCastleProvider.getInstance())
         }
+
+        private val unwrap = UnwrapWETH9Method(BigInteger.TEN, Address("0x61384196310fc3ccca28519de129d535b3d52381"))
+        private val exactInput = ExactInputMethod(ByteArray(43) { 1 }, unwrap.recipient, BigInteger.TEN, BigInteger.ONE)
 
         // Mainnet tx 0xf905c871a13779f2d4867cf7a66232c6582afb90cd5a5e9d155b1eebed660d48 to SwapRouter
         private val realInput = (

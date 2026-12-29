@@ -46,7 +46,7 @@ class SwapRouter(private val dexType: DexType) {
         val recipient = tradeData.options.recipient ?: receiveAddress
 
         val swapRecipient = when {
-            tradeData.tokenOut.isEther -> Address("0x0000000000000000000000000000000000000002")
+            tradeData.tokenOut.isEther -> ADDRESS_THIS
             else -> recipient
         }
 
@@ -133,6 +133,31 @@ class SwapRouter(private val dexType: DexType) {
                     amountInMaximum = tradeData.amountInMaximum,
                 )
             }
+        }
+    }
+
+    companion object {
+        internal val MSG_SENDER = Address("0x0000000000000000000000000000000000000001")
+        internal val ADDRESS_THIS = Address("0x0000000000000000000000000000000000000002")
+
+        private val routerAddresses: Set<Address> by lazy {
+            DexType.values().flatMap { dexType ->
+                Chain.values().mapNotNull { chain ->
+                    try {
+                        SwapRouter(dexType).swapRouterAddress(chain)
+                    } catch (_: IllegalStateException) {
+                        null
+                    }
+                }
+            }.toSet()
+        }
+
+        /** Routers replace two reserved recipients with the sender and themselves; another contract may pay them literally. */
+        internal fun paidAddress(recipient: Address, sender: Address, contract: Address): Address = when {
+            contract !in routerAddresses -> recipient
+            recipient == MSG_SENDER -> sender
+            recipient == ADDRESS_THIS -> contract
+            else -> recipient
         }
     }
 }
