@@ -3,7 +3,6 @@ package io.horizontalsystems.ethereumkit.contracts
 import io.horizontalsystems.ethereumkit.crypto.CryptoUtils
 import io.horizontalsystems.ethereumkit.models.Address
 import io.horizontalsystems.ethereumkit.spv.core.toBigInteger
-import io.horizontalsystems.ethereumkit.spv.core.toInt
 import java.math.BigInteger
 import kotlin.math.max
 
@@ -74,21 +73,15 @@ object ContractMethodHelper {
                     position += 32
                 }
                 List::class -> {
-                    val arrayPosition = inputArguments.copyOfRange(position, position + 32).toInt()
-                    val array = parseAddressArray(arrayPosition, inputArguments)
-                    parsedArguments.add(array)
+                    parsedArguments.add(parseAddressArray(inputArguments.wordAt(position), inputArguments))
                     position += 32
                 }
                 ByteArray::class -> {
-                    val arrayPosition = inputArguments.copyOfRange(position, position + 32).toInt()
-                    val byteArray: ByteArray = parseByteArray(arrayPosition, inputArguments)
-                    parsedArguments.add(byteArray)
+                    parsedArguments.add(parseByteArray(inputArguments.wordAt(position), inputArguments))
                     position += 32
                 }
                 Bytes32Array::class -> {
-                    val arrayPosition = inputArguments.copyOfRange(position, position + 32).toInt()
-                    val bytes32Array = parseBytes32Array(arrayPosition, inputArguments)
-                    parsedArguments.add(bytes32Array)
+                    parsedArguments.add(parseBytes32Array(inputArguments.wordAt(position), inputArguments))
                     position += 32
                 }
                 BytesArray::class -> {
@@ -96,14 +89,13 @@ object ContractMethodHelper {
                     position += 32
                 }
                 is DynamicStruct -> {
-                    val argumentsPosition = inputArguments.copyOfRange(position, position + 32).toInt()
-                    val structParameterData = inputArguments.copyOfRange(argumentsPosition, inputArguments.size)
+                    val structParameterData = inputArguments.tail(inputArguments.wordAt(position))
                     val structParameter = decodeABI(structParameterData, type.argumentTypes)
                     parsedArguments.add(structParameter)
                     position += 32
                 }
                 is StaticStruct -> {
-                    val structParameterData = inputArguments.copyOfRange(position, inputArguments.size)
+                    val structParameterData = inputArguments.tail(position)
                     val structParameter = decodeABI(structParameterData, type.argumentTypes)
                     parsedArguments.add(structParameter)
                     position += 32 * type.argumentTypes.size
@@ -115,15 +107,7 @@ object ContractMethodHelper {
     }
 
     private fun parseBytes32Array(startPosition: Int, inputArguments: ByteArray): Bytes32Array {
-        val dataStartPosition = startPosition + 32
-        val size = inputArguments.copyOfRange(startPosition, dataStartPosition).toInt()
-        val array: Array<ByteArray> = Array(size) { byteArrayOf() }
-
-        for (i in 0 until size) {
-            array[i] = inputArguments.copyOfRange(dataStartPosition + 32 * i, dataStartPosition + 32 * (i + 1))
-        }
-
-        return Bytes32Array(array)
+        return Bytes32Array(inputArguments.arrayWordsAt(startPosition).toTypedArray())
     }
 
     private fun parseAddress(address: ByteArray): Address {
@@ -137,10 +121,7 @@ object ContractMethodHelper {
 
     private fun parseBytesArray(startPosition: Int, inputArguments: ByteArray): BytesArray {
         val headStart = startPosition + 32
-        val count = inputArguments.wordAt(startPosition)
-        if (count > (inputArguments.size - headStart) / 32) {
-            throw IndexOutOfBoundsException("bytes[] count $count exceeds the data")
-        }
+        val count = inputArguments.arraySizeAt(startPosition)
         // Canonical encoding never shares tails, so a larger total means offsets point at one tail repeatedly.
         var totalSize = 0
         val elements = List(count) { i ->
@@ -150,6 +131,17 @@ object ContractMethodHelper {
             }
         }
         return BytesArray(elements)
+    }
+
+    private fun ByteArray.arrayWordsAt(position: Int): List<ByteArray> =
+        List(arraySizeAt(position)) { i -> range(position + 32 * (i + 1), 32) }
+
+    private fun ByteArray.arraySizeAt(position: Int): Int {
+        val count = wordAt(position)
+        if (count > (size - position) / 32 - 1) {
+            throw IndexOutOfBoundsException("Array of $count elements exceeds the data")
+        }
+        return count
     }
 
     // Unlike toInt(), which keeps the low 32 bits, rejects a word that does not fit instead of truncating it.
@@ -168,14 +160,10 @@ object ContractMethodHelper {
         return copyOfRange(from, from + length)
     }
 
+    private fun ByteArray.tail(from: Int): ByteArray = range(from, size - from)
+
     private fun parseAddressArray(positionStart: Int, inputArguments: ByteArray): List<Address> {
-        val sizePositionEnd = positionStart + 32
-        val arraySize = inputArguments.copyOfRange(positionStart, sizePositionEnd).toInt()
-        val addressArray = mutableListOf<Address>()
-        for (address in inputArguments.copyOfRange(sizePositionEnd, sizePositionEnd + arraySize * 32).toList().chunked(32)) {
-            addressArray.add(parseAddress(address.toByteArray()))
-        }
-        return addressArray
+        return inputArguments.arrayWordsAt(positionStart).map(::parseAddress)
     }
 
     private fun pad(data: ByteArray): ByteArray {
