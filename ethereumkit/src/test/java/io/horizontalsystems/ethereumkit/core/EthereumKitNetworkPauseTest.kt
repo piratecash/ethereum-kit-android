@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.yield
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -143,6 +144,20 @@ class EthereumKitNetworkPauseTest {
         io.triggerActions()
 
         coVerify(exactly = 1) { transactionManager.handle(listOf(transaction), any()) }
+    }
+
+    @Test
+    fun send_savingAcceptedTransactionFails_failsUnconfirmed() {
+        val transaction = Transaction(hash = byteArrayOf(1), timestamp = 0, isFailed = false)
+        val storageError = IllegalStateException("disk full")
+        every { blockchain.send(any(), any()) } returns Single.just(transaction)
+        coEvery { transactionManager.handle(any(), any()) } throws storageError
+
+        val observer = ethereumKit().send(mockk(), mockk()).test()
+
+        val error = observer.errors().single() as EthereumKit.BroadcastUnconfirmed
+        assertArrayEquals(transaction.hash, error.transactionHash)
+        assertEquals(storageError.message, error.cause?.message)
     }
 
     @Test

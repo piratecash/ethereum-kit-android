@@ -521,7 +521,14 @@ class EthereumKit(
 
     fun send(rawTransaction: RawTransaction, signature: Signature): Single<FullTransaction> {
         return blockchain.send(rawTransaction, signature)
-            .flatMapPersisting { transaction -> transactionManager.handle(listOf(transaction)).first() }
+            .flatMapPersisting { transaction ->
+                try {
+                    transactionManager.handle(listOf(transaction)).first()
+                } catch (error: Throwable) {
+                    // The network has already accepted it, so this must not look like a failed send.
+                    throw BroadcastUnconfirmed(transaction.hash, error)
+                }
+            }
     }
 
     fun signedRawTransaction(
@@ -765,6 +772,12 @@ class EthereumKit(
         class NotStarted : SyncError()
         class NoNetworkConnection : SyncError()
     }
+
+    /** The transaction may have reached the network although [send] failed: it must not be sent again as a new one. */
+    class BroadcastUnconfirmed(
+        val transactionHash: ByteArray,
+        cause: Throwable
+    ) : Exception("Broadcast of ${transactionHash.toHexString()} unconfirmed", cause)
 
     companion object {
 

@@ -3,6 +3,7 @@ package io.horizontalsystems.ethereumkit.api.core
 import co.touchlab.kermit.Logger
 import com.google.gson.Gson
 import io.horizontalsystems.ethereumkit.api.jsonrpc.JsonRpc
+import io.horizontalsystems.ethereumkit.network.BroadcastAttempts
 import io.horizontalsystems.ethereumkit.network.JsonRpcService
 import io.horizontalsystems.ethereumkit.network.RedactedLoggingInterceptor
 import io.horizontalsystems.ethereumkit.network.SharedHttpClient
@@ -43,6 +44,7 @@ class NodeApiProvider(
             eventListenerFactory?.let { eventListenerFactory(it) }
             addInterceptor(loggingInterceptor)
             addInterceptor(headersInterceptor)
+            addNetworkInterceptor(BroadcastAttempts.Counter)
         }
 
         val retrofit = Retrofit.Builder()
@@ -66,7 +68,7 @@ class NodeApiProvider(
 
             for (uri in uris) {
                 try {
-                    val rpcResponse = service.call(uri, gson.toJson(rpc)).blockingGet()
+                    val rpcResponse = service.call(uri, gson.toJson(rpc), rpc.broadcastAttempts).blockingGet()
                     val response = rpc.parseResponse(rpcResponse, gson)
 
                     emitter.onSuccess(response)

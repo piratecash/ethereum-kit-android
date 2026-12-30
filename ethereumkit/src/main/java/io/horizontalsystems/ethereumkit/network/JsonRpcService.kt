@@ -5,6 +5,7 @@ import io.reactivex.Single
 import retrofit2.http.Body
 import retrofit2.http.Headers
 import retrofit2.http.POST
+import retrofit2.http.Tag
 import retrofit2.http.Url
 import java.net.URI
 
@@ -18,5 +19,9 @@ interface JsonRpcService {
 
     @POST
     @Headers("Content-Type: application/json", "Accept: application/json")
-    fun call(@Url uri: URI, @Body jsonRpc: String): Single<RpcResponse>
+    fun call(
+        @Url uri: URI,
+        @Body jsonRpc: String,
+        @Tag broadcastAttempts: BroadcastAttempts? = null
+    ): Single<RpcResponse>
 }

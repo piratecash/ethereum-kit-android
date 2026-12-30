@@ -28,8 +28,7 @@ import io.horizontalsystems.ethereumkit.core.INonceProvider
 import io.horizontalsystems.ethereumkit.core.RawTransactionBroadcaster
 import io.horizontalsystems.ethereumkit.core.RpcApiProviderFactory
 import io.horizontalsystems.ethereumkit.core.TransactionBuilder
-import io.horizontalsystems.ethereumkit.core.isKnownTransactionError
-import io.horizontalsystems.ethereumkit.core.isPermanentBroadcastError
+import io.horizontalsystems.ethereumkit.core.confirmDelivery
 import io.horizontalsystems.ethereumkit.core.rxIoDispatcher
 import io.horizontalsystems.ethereumkit.core.transactionExists
 import io.horizontalsystems.ethereumkit.models.Address
@@ -40,6 +39,7 @@ import io.horizontalsystems.ethereumkit.models.RpcSource
 import io.horizontalsystems.ethereumkit.models.Signature
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.horizontalsystems.ethereumkit.models.TransactionLog
+import io.horizontalsystems.ethereumkit.network.BroadcastAttempts
 import io.reactivex.Single
 import io.reactivex.disposables.CompositeDisposable
 import io.reactivex.disposables.Disposable
@@ -162,17 +162,13 @@ class RpcBlockchain(
     override fun send(rawTransaction: RawTransaction, signature: Signature): Single<Transaction> {
         val transaction = transactionBuilder.transaction(rawTransaction, signature)
         val encoded = transactionBuilder.encode(rawTransaction, signature)
+        val attempts = BroadcastAttempts()
 
-        return syncer.single(SendRawTransactionJsonRpc(encoded))
+        return syncer.single(SendRawTransactionJsonRpc(encoded, attempts))
+            .confirmDelivery(transaction.hash, attempts) {
+                transactionExists(transaction.hash, RawTransactionBroadcaster.networkTimeout)
+            }
             .map { transaction }
-            .onErrorResumeNext { error: Throwable -> recoverAlreadyBroadcast(transaction, error) }
-    }
-
-    private fun recoverAlreadyBroadcast(transaction: Transaction, error: Throwable): Single<Transaction> = when {
-        error.isKnownTransactionError() -> Single.just(transaction)
-        error.isPermanentBroadcastError() -> transactionExists(transaction.hash, RawTransactionBroadcaster.networkTimeout)
-            .flatMap { exists -> if (exists) Single.just(transaction) else Single.error(error) }
-        else -> Single.error(error)
     }
 
     override fun sendRawTransaction(rawTransaction: ByteArray): Single<ByteArray> {

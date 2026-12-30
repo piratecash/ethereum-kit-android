@@ -7,6 +7,7 @@ import io.horizontalsystems.ethereumkit.api.jsonrpc.SubscribeJsonRpc
 import io.horizontalsystems.ethereumkit.api.jsonrpcsubscription.NewHeadsRpcSubscription
 import io.horizontalsystems.ethereumkit.api.jsonrpcsubscription.RpcSubscription
 import io.horizontalsystems.ethereumkit.core.EthereumKit
+import io.horizontalsystems.ethereumkit.core.awaitAtMost
 import io.reactivex.Single
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -47,7 +48,7 @@ class WebSocketRpcSyncer(
     }
 
     override fun <T : Any> single(rpc: JsonRpc<T>): Single<T> {
-        return Single.create { emitter ->
+        val response = Single.create<T> { emitter ->
             send(
                     rpc = rpc,
                     onSuccess = {
@@ -58,6 +59,8 @@ class WebSocketRpcSyncer(
                     }
             )
         }
+        // A gateway may lose one answer and keep the socket; the caller of a broadcast has to learn that.
+        return if (rpc.broadcastAttempts == null) response else response.awaitAtMost(BROADCAST_ANSWER_SECONDS)
     }
     //endregion
 
@@ -98,6 +101,7 @@ class WebSocketRpcSyncer(
         rpc.id = currentRpcId.addAndGet(1)
 
         rpcSocket.send(rpc)
+        rpc.broadcastAttempts?.onPosted()
 
         rpcHandlers[rpc.id] = handler
     }
@@ -154,6 +158,10 @@ class WebSocketRpcSyncer(
                     logger.w(error) { "NewHeads Handle Failed: ${error.javaClass.simpleName}" }
                 }
         )
+    }
+
+    private companion object {
+        const val BROADCAST_ANSWER_SECONDS = 30L
     }
 
 }

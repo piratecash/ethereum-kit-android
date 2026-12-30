@@ -31,6 +31,7 @@ kotlin {
                 implementation(libs.androidx.test.core)
                 implementation(libs.mockk)
                 implementation(libs.kotlinx.coroutines.test)
+                implementation("com.squareup.okhttp3:mockwebserver:4.9.0")
             }
         }
         named("androidInstrumentedTest") {
