@@ -7,11 +7,14 @@ import io.horizontalsystems.ethereumkit.api.jsonrpc.JsonRpc
 import io.horizontalsystems.ethereumkit.api.jsonrpc.models.RpcTransaction
 import io.horizontalsystems.ethereumkit.core.INonceProvider
 import io.horizontalsystems.ethereumkit.core.TransactionBuilder
+import io.horizontalsystems.ethereumkit.core.confirmDelivery
+import io.horizontalsystems.ethereumkit.core.flatMapPersisting
 import io.horizontalsystems.ethereumkit.models.Address
 import io.horizontalsystems.ethereumkit.models.DefaultBlockParameter
 import io.horizontalsystems.ethereumkit.models.RawTransaction
 import io.horizontalsystems.ethereumkit.models.Signature
 import io.horizontalsystems.ethereumkit.models.Transaction
+import io.horizontalsystems.ethereumkit.network.BroadcastAttempts
 import io.reactivex.Single
 import java.util.Optional
 
@@ -31,15 +34,27 @@ class MerkleRpcBlockchain(
         return syncer.single(GetTransactionCountJsonRpc(address, defaultBlockParameter))
     }
 
-    fun send(rawTransaction: RawTransaction, signature: Signature, sourceTag: String): Single<Transaction> {
+    fun send(rawTransaction: RawTransaction, signature: Signature, sourceTag: String): Single<Transaction> =
+        send(rawTransaction, signature, sourceTag) { it }
+
+    /** [afterSaved] runs in the same non-skippable step as saving the hash, once Merkle accepted the transaction. */
+    internal fun <R : Any> send(
+        rawTransaction: RawTransaction,
+        signature: Signature,
+        sourceTag: String,
+        afterSaved: suspend (Transaction) -> R,
+    ): Single<R> {
         val tx = transactionBuilder.transaction(rawTransaction, signature)
         val encoded = transactionBuilder.encode(rawTransaction, signature)
+        val attempts = BroadcastAttempts()
 
-        return syncer.single(MerkleSendRawTransactionJsonRpc(encoded, sourceTag))
-            .doOnSuccess { txHash ->
+        return syncer.single(MerkleSendRawTransactionJsonRpc(encoded, sourceTag, attempts))
+            // Public nodes do not see a protected transaction, so only Merkle can be asked.
+            .confirmDelivery(tx.hash, attempts) { transaction(tx.hash).map { it.isPresent } }
+            .flatMapPersisting { txHash ->
                 manager.save(MerkleTransactionHash(txHash))
+                afterSaved(tx)
             }
-            .map { tx }
     }
 
     fun transaction(transactionHash: ByteArray): Single<Optional<RpcTransaction>> {

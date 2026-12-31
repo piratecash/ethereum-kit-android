@@ -69,8 +69,10 @@ class IntTypeAdapter(private val isHex: Boolean = true) : TypeAdapter<Int?>() {
             reader.nextNull()
             return null
         }
+        // Nodes send quantities as hex strings, while a JSON number, such as an error code, is decimal.
+        val isHexString = isHex && reader.peek() == JsonToken.STRING
         val stringValue = reader.nextString()
-        return if (isHex) stringValue.hexStringToIntOrNull() else stringValue.toIntOrNull()
+        return if (isHexString) stringValue.hexStringToIntOrNull() else stringValue.toIntOrNull()
     }
 }
 

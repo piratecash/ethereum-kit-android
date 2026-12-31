@@ -4,11 +4,14 @@ import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.annotations.SerializedName
 import io.horizontalsystems.ethereumkit.api.core.RpcResponse
+import io.horizontalsystems.ethereumkit.network.BroadcastAttempts
 import java.lang.reflect.Type
 
 abstract class JsonRpc<T>(
         val method: String,
-        val params: List<Any>
+        val params: List<Any>,
+        /** Set only for a send that has to learn whether the transaction left the device. */
+        @Transient val broadcastAttempts: BroadcastAttempts? = null
 ) {
     @SerializedName("jsonrpc")
     val version: String = "2.0"
@@ -17,8 +20,10 @@ abstract class JsonRpc<T>(
     protected abstract val typeOfResult: Type
 
     fun parseResponse(response: RpcResponse, gson: Gson): T {
-        if (response.error != null) {
-            throw ResponseError.RpcError(response.error)
+        response.error?.let { error ->
+            // Gson ignores the non-null type: a node may send an error without a text.
+            val message: String? = error.message
+            throw ResponseError.RpcError(error.copy(message = message.orEmpty()))
         }
 
         val result = parseResult(response.result, gson)
