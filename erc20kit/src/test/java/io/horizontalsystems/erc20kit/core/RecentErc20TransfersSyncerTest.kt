@@ -53,7 +53,7 @@ class RecentErc20TransfersSyncerTest {
 
         val result = syncer.getTransactionsSingle().blockingGet()
 
-        assertTrue(result.first.isEmpty())
+        assertTrue(result.transactions.isEmpty())
         coVerify(exactly = 0) { provider.getTokenTransactions(any<Long>()) }
     }
 
@@ -65,8 +65,8 @@ class RecentErc20TransfersSyncerTest {
 
         val result = syncer.getTransactionsSingle().blockingGet()
 
-        assertTrue(result.first.isEmpty())
-        assertFalse(result.second)
+        assertTrue(result.transactions.isEmpty())
+        assertFalse(result.initial)
         coVerify(exactly = 1) { provider.getTokenTransactions(-4000L) }
         assertEquals(1, storage.savedIfAbsentEvents.size)
         assertTrue(storage.savedEvents.isEmpty())
@@ -207,7 +207,7 @@ class RecentErc20TransfersSyncerTest {
         clock.advance(Duration.ofSeconds(31))
         syncer.getTransactionsSingle().blockingGet()
 
-        assertTrue(result.first.isEmpty())
+        assertTrue(result.transactions.isEmpty())
         coVerify(exactly = 1) { provider.getTokenTransactions(any<Long>()) }
     }
 

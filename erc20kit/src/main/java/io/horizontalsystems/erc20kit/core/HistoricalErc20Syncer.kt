@@ -109,7 +109,7 @@ class HistoricalErc20Syncer(
             } catch (e: CancellationException) {
                 logger.d { "Historical sync cancelled" }
             } catch (e: Throwable) {
-                logger.e(e) { "Historical sync failed" }
+                logger.e { "Historical sync failed (${e.javaClass.simpleName})" }
                 _syncState.value = EthereumKit.HistoricalSyncState.Idle
             }
         }
@@ -173,7 +173,8 @@ class HistoricalErc20Syncer(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            logger.e(e) { "Historical sync batch failed for blocks $fromBlock-$toBlock" }
+            // Without the exception itself: its text may contain the node's address with a key.
+            logger.e { "Historical sync batch failed for blocks $fromBlock-$toBlock (${e.javaClass.simpleName})" }
             false
         }
     }

@@ -13,6 +13,7 @@ import io.horizontalsystems.ethereumkit.models.DefaultBlockParameter
 import io.horizontalsystems.ethereumkit.models.Eip20Event
 import io.horizontalsystems.ethereumkit.models.GasPrice
 import io.horizontalsystems.ethereumkit.models.InternalTransaction
+import io.horizontalsystems.ethereumkit.models.LoadedTransactions
 import io.horizontalsystems.ethereumkit.models.ProviderEip1155Transaction
 import io.horizontalsystems.ethereumkit.models.ProviderEip721Transaction
 import io.horizontalsystems.ethereumkit.models.ProviderInternalTransaction
@@ -135,6 +136,13 @@ interface IEip20Storage {
     suspend fun saveSyncBlockInfo(lastScannedBlock: Long?, historicalMinScannedBlock: Long?)
 
     /**
+     * Where the node scan stands while the explorer has never answered. Kept apart from the cursor, or the explorer
+     * would later skip the history below the scanned window.
+     */
+    suspend fun getNodeScannedBlock(): Long?
+    suspend fun saveNodeScannedBlock(blockNumber: Long)
+
+    /**
      * Drops the sync state when a cursor sits more than [margin] blocks above [chainHead]: such a
      * value cannot come from this chain, only from a fallback that scanned a foreign one.
      */
@@ -150,7 +158,10 @@ interface ITransactionSyncer {
     /** False for syncers that only talk to the RPC node, so they can run without spending explorer quota. */
     val requiresExplorer: Boolean get() = true
 
-    fun getTransactionsSingle(): Single<Pair<List<Transaction>, Boolean>>
+    fun getTransactionsSingle(): Single<LoadedTransactions>
+
+    /** The [transactions] this loader returned are stored; only now may it move its position past them. */
+    suspend fun onTransactionsSaved(transactions: List<Transaction>) {}
 
     /** A token balance changed, so history may lack a recent transfer. */
     fun onTokenBalanceChanged() {}
@@ -217,12 +228,26 @@ interface TokenTransactionProvider {
 
     suspend fun getTokenTransactions(fromBlock: Long, toBlock: Long): TokenTransactionsResult
 
+    /**
+     * The same range in portions of ascending blocks; [TokenTransactionsResult.lastScannedBlock] is the last block
+     * of the portion. The next one is requested only after the collector is done with the previous one.
+     */
+    fun scanTokenTransactions(fromBlock: Long, toBlock: Long): Flow<TokenTransactionsResult>
+
     suspend fun fetchBlockNumber(): Long
 
     data class TokenTransactionsResult(
         val transactions: List<ProviderTokenTransaction>,
         val lastScannedBlock: Long
     )
+}
+
+interface TokenScanListener {
+    /** Everything up to [blockNumber] is stored, the rest is still to be scanned. */
+    fun onTokenBlocksScanned(blockNumber: Long)
+
+    /** Nothing is left to scan: the explorer covered the range, or no node is able to scan it. */
+    fun onTokenScanClosed()
 }
 
 interface INonceProvider {

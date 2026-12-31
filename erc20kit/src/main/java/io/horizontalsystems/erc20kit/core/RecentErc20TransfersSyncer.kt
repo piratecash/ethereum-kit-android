@@ -6,8 +6,8 @@ import io.horizontalsystems.ethereumkit.core.ITransactionSyncer
 import io.horizontalsystems.ethereumkit.core.TokenTransactionProvider
 import io.horizontalsystems.ethereumkit.core.TransactionManager
 import io.horizontalsystems.ethereumkit.core.storage.TransactionSyncSourceStorage
+import io.horizontalsystems.ethereumkit.models.LoadedTransactions
 import io.horizontalsystems.ethereumkit.models.SyncSource
-import io.horizontalsystems.ethereumkit.models.Transaction
 import io.reactivex.Single
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -41,10 +41,10 @@ class RecentErc20TransfersSyncer(
     }
 
     // Persists and handles its own result, so neither a failing sibling syncer nor a disposed zip can discard it.
-    override fun getTransactionsSingle(): Single<Pair<List<Transaction>, Boolean>> =
+    override fun getTransactionsSingle(): Single<LoadedTransactions> =
         rxSingle(Dispatchers.IO) {
             scanIfDue()
-            emptyList<Transaction>() to false
+            LoadedTransactions(emptyList(), false)
         }
 
     private suspend fun scanIfDue() {
@@ -62,7 +62,8 @@ class RecentErc20TransfersSyncer(
             throw e
         } catch (e: Throwable) {
             // No re-arm: the explorer still delivers these transfers.
-            log.w(e) { "recent ERC-20 transfers scan failed" }
+            // Without the exception itself: its text may contain the node's address with a key.
+            log.w { "recent ERC-20 transfers scan failed (${e.javaClass.simpleName})" }
         } finally {
             inFlight.set(false)
         }

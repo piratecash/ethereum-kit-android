@@ -806,7 +806,11 @@ class TransactionRescannerTest {
             EthereumTransactionSyncer(provider, syncerStateStorage, syncSourceStorage),
             InternalTransactionSyncer(provider, storage)
         )
-        syncers.forEach { manager.handle(it.getTransactionsSingle().blockingGet().first) }
+        syncers.forEach { syncer ->
+            val loaded = syncer.getTransactionsSingle().blockingGet()
+            manager.handle(loaded.transactions, loaded.initial, loaded.internalTransactions)
+            syncer.onTransactionsSaved(loaded.transactions)
+        }
     }
 
     private suspend fun givenSyncedHistory(

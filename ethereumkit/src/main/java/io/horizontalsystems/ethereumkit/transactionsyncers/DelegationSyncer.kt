@@ -11,6 +11,7 @@ import io.horizontalsystems.ethereumkit.core.TransactionManager
 import io.horizontalsystems.ethereumkit.core.rxIoDispatcher
 import io.horizontalsystems.ethereumkit.models.Address
 import io.horizontalsystems.ethereumkit.models.DefaultBlockParameter
+import io.horizontalsystems.ethereumkit.models.LoadedTransactions
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.horizontalsystems.ethereumkit.models.currentDelegate
 import io.horizontalsystems.ethereumkit.models.ownDelegates
@@ -43,7 +44,7 @@ class DelegationSyncer(
     private var published: CurrentDelegate = CurrentDelegate.Unknown
     private var republishPending = false
 
-    override fun getTransactionsSingle(): Single<Pair<List<Transaction>, Boolean>> =
+    override fun getTransactionsSingle(): Single<LoadedTransactions> =
         rxSingle(rxIoDispatcher) {
             if (runLock.tryLock()) {
                 try {
@@ -108,6 +109,6 @@ class DelegationSyncer(
 
     private companion object {
         const val BATCH = 20
-        val EMPTY_RESULT = Pair(emptyList<Transaction>(), false)
+        val EMPTY_RESULT = LoadedTransactions(emptyList(), false)
     }
 }

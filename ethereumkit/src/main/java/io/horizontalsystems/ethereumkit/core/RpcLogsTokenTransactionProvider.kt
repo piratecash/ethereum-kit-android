@@ -33,11 +33,15 @@ import retrofit2.Retrofit
 import retrofit2.adapter.rxjava2.RxJava2CallAdapterFactory
 import retrofit2.converter.gson.GsonConverterFactory
 import retrofit2.converter.scalars.ScalarsConverterFactory
+import java.io.IOException
 import java.math.BigInteger
 import java.net.URI
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
 
 class RpcLogsTokenTransactionProvider(
     private val uris: List<URI>,
@@ -112,75 +116,42 @@ class RpcLogsTokenTransactionProvider(
         fromBlock: Long,
         toBlock: Long
     ): TokenTransactionProvider.TokenTransactionsResult {
-        val minBlock = minOf(fromBlock, toBlock)
         val maxBlock = maxOf(fromBlock, toBlock)
-        val allLogs = fetchAllLogsWithAdaptiveChunking(minBlock, maxBlock)
-
-        // Convert logs to ProviderTokenTransaction
-        val transactions = allLogs
-            .distinctBy { it.transactionHash.toHexString() + it.logIndex }
-            .mapNotNull { log -> convertLogToTransaction(log) }
-            .sortedByDescending { it.blockNumber }
+        val transactions = scanTokenTransactions(minOf(fromBlock, toBlock), maxBlock).toList().flatMap { it.transactions }
 
         return TokenTransactionProvider.TokenTransactionsResult(
-            transactions,
+            transactions.sortedByDescending { it.blockNumber },
             maxBlock
         )
     }
 
-    override suspend fun fetchBlockNumber(): Long {
-        val rpc = BlockNumberJsonRpc()
-        return executeRpcWithFallback(rpc)
+    override fun scanTokenTransactions(
+        fromBlock: Long,
+        toBlock: Long
+    ): Flow<TokenTransactionProvider.TokenTransactionsResult> = flow {
+        val route = LogScanRoute(uris, logger)
+        var from = fromBlock
+        while (from <= toBlock) {
+            val portion = route.request { uri, width -> fetchPortion(from, minOf(from + width - 1, toBlock), uri) }
+            logger.d { "Fetched logs (${portion.transactions.size} from $from to ${portion.lastScannedBlock}), left ${toBlock - portion.lastScannedBlock} blocks" }
+            emit(portion)
+            from = portion.lastScannedBlock + 1
+        }
     }
 
-    /**
-     * Adaptive chunking: start with large chunk (10M), halve on error until MIN_CHUNK_SIZE.
-     * If MIN_CHUNK_SIZE fails, switch to next URI and continue from current position.
-     */
-    private suspend fun fetchAllLogsWithAdaptiveChunking(
-        startBlock: Long,
-        endBlock: Long
-    ): List<TransactionLog> {
-        val allLogs = mutableListOf<TransactionLog>()
-        var currentFrom = startBlock
-        var currentChunkSize = INITIAL_CHUNK_SIZE
-        var uriIndex = 0
-        var lastError: Throwable = Error("No URIs available")
+    override suspend fun fetchBlockNumber(): Long =
+        LogScanRoute(uris, logger).request { uri, _ -> executeRpcOnUri(BlockNumberJsonRpc(), uri) }
 
-        while (currentFrom <= endBlock && uriIndex < uris.size) {
-            coroutineContext.ensureActive()
-            val uri = uris[uriIndex]
-            val to = minOf(currentFrom + currentChunkSize - 1, endBlock)
-            try {
-                val chunkLogs = fetchLogsForChunk(currentFrom, to, uri)
-                logger.d { "Fetched logs (${chunkLogs.size} from $currentFrom to $to (${to - currentFrom}), left ${endBlock - to} blocks for chainId $chainId" }
-                allLogs.addAll(chunkLogs)
-                currentFrom = to + 1
-                // Reset to initial size on success
-                currentChunkSize = INITIAL_CHUNK_SIZE
-            } catch (e: Throwable) {
-                lastError = e
-                if (currentChunkSize > MIN_CHUNK_SIZE) {
-                    // Halve the chunk size and retry on same URI
-                    currentChunkSize = maxOf(currentChunkSize / 2, MIN_CHUNK_SIZE)
-                    logger.w { "Chunk failed, reducing size to $currentChunkSize" }
-                } else {
-                    // Min chunk size failed, switch to next URI and reset chunk size
-                    uriIndex++
-                    currentChunkSize = INITIAL_CHUNK_SIZE
-                    logger.w { "Min chunk failed, switching to next URI" }
-                }
+    private suspend fun fetchPortion(fromBlock: Long, toBlock: Long, uri: URI): TokenTransactionProvider.TokenTransactionsResult {
+        val transactions = fetchLogsForChunk(fromBlock, toBlock, uri)
+            .distinctBy { it.transactionHash.toHexString() + it.logIndex }
+            .mapNotNull { log ->
+                // Every log costs several more requests, none of them wanted after a pause.
+                currentCoroutineContext().ensureActive()
+                convertLogToTransaction(log)
             }
-        }
 
-        coroutineContext.ensureActive()
-
-        if (currentFrom <= endBlock) {
-            // All URIs exhausted before completing
-            throw lastError
-        }
-
-        return allLogs
+        return TokenTransactionProvider.TokenTransactionsResult(transactions, toBlock)
     }
 
     private fun fetchLogsForChunk(fromBlock: Long, toBlock: Long, uri: URI): List<TransactionLog> {
@@ -212,7 +183,7 @@ class RpcLogsTokenTransactionProvider(
         return try {
             val txHashHex = log.transactionHash.toHexString()
             val tokenMeta = getTokenMeta(log.address)
-            val timestamp = getBlockTimestamp(log.blockNumber)
+            val timestamp = getBlockTimestamp(log.blockNumber) ?: throw IOException("No node has block ${log.blockNumber}")
             val tx = getTransaction(txHashHex)
             val receipt = getReceipt(txHashHex)
 
@@ -271,6 +242,8 @@ class RpcLogsTokenTransactionProvider(
                 tokenMetaResolved = tokenMeta.resolved
             )
         } catch (e: Throwable) {
+            // Says nothing about the log itself: the portion is requested again instead of losing the transfer.
+            if (e.isTemporary()) throw e
             logger.w(e) { "Failed to convert log to transaction" }
             null
         }
@@ -289,27 +262,12 @@ class RpcLogsTokenTransactionProvider(
     }
 
     private fun fetchTokenString(contractAddress: Address, methodId: ByteArray): String? {
-        return try {
-            val rpc = CallJsonRpc(contractAddress, methodId, DefaultBlockParameter.Latest)
-            val result = executeRpcWithFallback(rpc)
-            decodeAbiString(result)
-        } catch (e: Throwable) {
-            null
-        }
+        return lookup(CallJsonRpc(contractAddress, methodId, DefaultBlockParameter.Latest))?.let(::decodeAbiString)
     }
 
     private fun fetchTokenDecimals(contractAddress: Address): Int? {
-        return try {
-            val rpc = CallJsonRpc(contractAddress, DECIMALS_METHOD_ID, DefaultBlockParameter.Latest)
-            val result = executeRpcWithFallback(rpc)
-            if (result.isNotEmpty()) {
-                result.toBigInteger().toInt()
-            } else {
-                DEFAULT_DECIMALS
-            }
-        } catch (e: Throwable) {
-            null
-        }
+        val result = lookup(CallJsonRpc(contractAddress, DECIMALS_METHOD_ID, DefaultBlockParameter.Latest)) ?: return null
+        return if (result.isNotEmpty()) result.toBigInteger().toInt() else DEFAULT_DECIMALS
     }
 
     private fun decodeAbiString(data: ByteArray): String? {
@@ -348,53 +306,40 @@ class RpcLogsTokenTransactionProvider(
         return String(data, Charsets.UTF_8).trim('\u0000').takeIf { it.isNotBlank() }
     }
 
-    private fun getBlockTimestamp(blockNumber: Long): Long {
+    private fun getBlockTimestamp(blockNumber: Long): Long? {
         blockTimestampCache[blockNumber]?.let { return it }
 
-        val rpc = GetBlockByNumberJsonRpc(blockNumber)
-        val block = executeRpcWithFallback(rpc)
-        blockTimestampCache[blockNumber] = block.timestamp
-        return block.timestamp
+        return lookup(GetBlockByNumberJsonRpc(blockNumber))?.timestamp?.also { blockTimestampCache[blockNumber] = it }
     }
 
     private fun getTransaction(txHashHex: String): RpcTransaction? {
         txCache[txHashHex]?.let { return it }
 
-        return try {
-            val rpc = GetTransactionByHashJsonRpc(txHashHex.hexStringToByteArray())
-            val tx = executeRpcWithFallback(rpc)
-            txCache[txHashHex] = tx
-            tx
-        } catch (e: Throwable) {
-            null
-        }
+        return lookup(GetTransactionByHashJsonRpc(txHashHex.hexStringToByteArray()))?.also { txCache[txHashHex] = it }
     }
 
     private fun getReceipt(txHashHex: String): RpcTransactionReceipt? {
         receiptCache[txHashHex]?.let { return it }
 
-        return try {
-            val rpc = GetTransactionReceiptJsonRpc(txHashHex.hexStringToByteArray())
-            val receipt = executeRpcWithFallback(rpc)
-            receiptCache[txHashHex] = receipt
-            receipt
-        } catch (e: Throwable) {
-            null
-        }
+        return lookup(GetTransactionReceiptJsonRpc(txHashHex.hexStringToByteArray()))?.also { receiptCache[txHashHex] = it }
     }
 
-    private fun <T : Any> executeRpcWithFallback(rpc: JsonRpc<T>): T {
-        rpc.id = currentRpcId.incrementAndGet()
-
-        var lastError: Throwable = Error("No URIs available")
-        for (uri in uris) {
+    /**
+     * Null when no node has the value and at least one of them said so: one dead node must not keep a token without
+     * `decimals()` failing forever. Throws when nobody gave an answer and someone still may.
+     */
+    private fun <T : Any> lookup(rpc: JsonRpc<T>): T? {
+        val errors = uris.map { uri ->
             try {
                 return executeRpcOnUri(rpc, uri)
             } catch (e: Throwable) {
-                lastError = e
+                e
             }
         }
-        throw lastError
+        val (temporary, final) = errors.partition { it.isTemporary() }
+        // An HTTP refusal, such as 403, says nothing about the value itself.
+        if (temporary.isNotEmpty() && final.none { it is JsonRpc.ResponseError }) throw temporary.last()
+        return null
     }
 
     private fun <T : Any> executeRpcOnUri(rpc: JsonRpc<T>, uri: URI): T {
@@ -426,8 +371,6 @@ class RpcLogsTokenTransactionProvider(
     )
 
     companion object {
-        private const val INITIAL_CHUNK_SIZE = 50_000L
-        private const val MIN_CHUNK_SIZE = 4999L
         private const val DEFAULT_DECIMALS = 18
 
         // Transfer(address indexed from, address indexed to, uint256 value)

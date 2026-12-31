@@ -1,6 +1,7 @@
 package io.horizontalsystems.ethereumkit.core
 
 import io.horizontalsystems.ethereumkit.decorations.DecorationManager
+import io.horizontalsystems.ethereumkit.decorations.UnknownTransactionDecoration
 import io.horizontalsystems.ethereumkit.models.Address
 import io.horizontalsystems.ethereumkit.models.InternalTransaction
 import io.horizontalsystems.ethereumkit.models.Transaction
@@ -22,6 +23,7 @@ import java.math.BigInteger
 class TransactionManagerTest {
 
     private val address = Address("0x9d6888ba1ea048dccac5c5f116e14d4713bc3673")
+    private val contract = Address("0x0000000000000000000000000000000000000002")
     private val swapHash = ByteArray(32) { 1 }
     private val storage = InMemoryTransactionStorage()
     private val manager = TransactionManager(address, storage, DecorationManager(address, storage, AccountDelegationState()), mockk(), mockk())
@@ -88,9 +90,61 @@ class TransactionManagerTest {
         assertArrayEquals(delegates, stored.authorizationDelegates)
     }
 
+    @Test
+    fun handle_withInternalTransactions_tagsRowAndStoresThemLast() = runTest {
+        manager.handle(listOf(contractCall()), internalTransactions = listOf(payout(traceId = "0")))
+
+        assertEquals(listOf("rows", "tags", "internal transactions"), storage.writes)
+        assertTrue(TransactionTag.EVM_COIN_INCOMING in storage.tags.map { it.name })
+        assertEquals(listOf("0"), storage.getInternalTransactions().map { it.traceId })
+    }
+
+    @Test
+    fun handle_savingRowsFails_storesNoInternalTransactions() = runTest {
+        storage.failRows = true
+
+        val failure = runCatching {
+            manager.handle(listOf(contractCall()), internalTransactions = listOf(payout(traceId = "0")))
+        }
+
+        assertTrue(failure.isFailure)
+        assertEquals(emptyList<InternalTransaction>(), storage.getInternalTransactions())
+    }
+
+    @Test
+    fun handle_newInternalTransaction_keepsStoredOnesInDecoration() = runTest {
+        storage.saveInternalTransactions(listOf(payout(traceId = "0")))
+
+        val full = manager.handle(listOf(contractCall()), internalTransactions = listOf(payout(traceId = "1"))).single()
+
+        val decoration = full.decoration as UnknownTransactionDecoration
+        assertEquals(listOf("0", "1"), decoration.internalTransactions.map { it.traceId })
+    }
+
+    @Test
+    fun handle_sameInternalTransactionTwice_publishesTheOneStorageKeeps() = runTest {
+        val twice = listOf(payout(traceId = "0"), payout(traceId = "0", value = BigInteger.ONE))
+
+        val full = manager.handle(listOf(contractCall()), internalTransactions = twice).single()
+
+        val decoration = full.decoration as UnknownTransactionDecoration
+        assertEquals(listOf(BigInteger.ONE), decoration.internalTransactions.map { it.value })
+    }
+
+    private fun contractCall() = Transaction(
+        swapHash, 1L, false, blockNumber = 100, from = address, to = contract, value = BigInteger.ZERO, input = byteArrayOf(1, 2, 3, 4)
+    )
+
+    private fun payout(traceId: String, value: BigInteger = BigInteger.TEN) =
+        InternalTransaction(swapHash, traceId, 100, from = contract, to = address, value = value)
+
     /** Mirrors the Room queries TransactionManager relies on; hashes compare by content like SQLite blobs. */
     private class InMemoryTransactionStorage : ITransactionStorage {
         private val rows = linkedMapOf<String, Transaction>()
+        private val internalTransactions = mutableListOf<InternalTransaction>()
+        val tags = mutableListOf<TransactionTag>()
+        val writes = mutableListOf<String>()
+        var failRows = false
         var beforeNextNonPendingRead: (suspend () -> Unit)? = null
 
         /** Suspends after the rows are read, as a Room read answers later with a snapshot. */
@@ -121,6 +175,8 @@ class TransactionManagerTest {
         private fun Transaction.detached() = copy(hash = hash.copyOf())
 
         override suspend fun save(transactions: List<Transaction>) {
+            check(!failRows)
+            writes += "rows"
             transactions.forEach { rows[it.hashString] = it.detached() }
         }
 
@@ -137,10 +193,19 @@ class TransactionManagerTest {
         }
 
         override suspend fun getLastInternalTransaction(): InternalTransaction? = null
-        override suspend fun getInternalTransactions() = emptyList<InternalTransaction>()
-        override suspend fun getInternalTransactionsByHashes(hashes: List<ByteArray>) = emptyList<InternalTransaction>()
-        override suspend fun saveInternalTransactions(internalTransactions: List<InternalTransaction>) = Unit
-        override suspend fun saveTags(tags: List<TransactionTag>) = Unit
+        override suspend fun getInternalTransactions() = internalTransactions.toList()
+        override suspend fun getInternalTransactionsByHashes(hashes: List<ByteArray>) =
+            internalTransactions.filter { stored -> hashes.any { it.contentEquals(stored.hash) } }
+
+        override suspend fun saveInternalTransactions(internalTransactions: List<InternalTransaction>) {
+            writes += "internal transactions"
+            this.internalTransactions += internalTransactions
+        }
+
+        override suspend fun saveTags(tags: List<TransactionTag>) {
+            writes += "tags"
+            this.tags += tags
+        }
         override suspend fun getDistinctTokenContractAddresses() = emptyList<String>()
         override suspend fun getTransactionsAfter(hash: ByteArray?) = emptyList<Transaction>()
         override suspend fun getTransactionsWithUnknownType(account: Address, limit: Int) = emptyList<Transaction>()

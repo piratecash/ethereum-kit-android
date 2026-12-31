@@ -164,6 +164,8 @@ class RecentErc20TransfersIntegrationTest {
             transactionSaver = transactionSaver,
             syncSourceStorage = syncSourceStorage,
             chainHeadProvider = mockk<ChainHeadProvider> { every { liveBlockHeight } returns null },
+            transactionManager = transactionManager,
+            scanListener = mockk(relaxed = true),
             log = Logger
         )
     }

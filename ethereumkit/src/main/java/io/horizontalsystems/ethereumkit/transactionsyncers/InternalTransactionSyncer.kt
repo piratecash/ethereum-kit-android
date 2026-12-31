@@ -5,8 +5,8 @@ import io.horizontalsystems.ethereumkit.core.ITransactionStorage
 import io.horizontalsystems.ethereumkit.core.ITransactionSyncer
 import io.horizontalsystems.ethereumkit.core.rxIoDispatcher
 import io.horizontalsystems.ethereumkit.core.toHexString
+import io.horizontalsystems.ethereumkit.models.LoadedTransactions
 import io.horizontalsystems.ethereumkit.models.ProviderInternalTransaction
-import io.horizontalsystems.ethereumkit.models.Transaction
 import io.reactivex.Single
 import kotlinx.coroutines.rx2.rxSingle
 
@@ -14,12 +14,6 @@ class InternalTransactionSyncer(
         private val transactionProvider: ITransactionProvider,
         private val storage: ITransactionStorage
 ) : ITransactionSyncer {
-
-    private suspend fun handle(transactions: List<ProviderInternalTransaction>) {
-        if (transactions.isEmpty()) return
-
-        storage.saveInternalTransactions(transactions.map { it.internalTransaction() })
-    }
 
     // Only the checkpoint block can overlap with storage: the request starts at it (inclusive),
     // so everything above it is new by construction.
@@ -39,23 +33,25 @@ class InternalTransactionSyncer(
         return transactions.filterNot { (it.hash.toHexString() to it.traceId) in stored }
     }
 
-    override fun getTransactionsSingle(): Single<Pair<List<Transaction>, Boolean>> =
+    override fun getTransactionsSingle(): Single<LoadedTransactions> =
         rxSingle(rxIoDispatcher) { storage.getLastInternalTransaction()?.blockNumber ?: 0 }
             .flatMap(::syncFrom)
 
-    private fun syncFrom(lastTransactionBlockNumber: Long): Single<Pair<List<Transaction>, Boolean>> {
+    private fun syncFrom(lastTransactionBlockNumber: Long): Single<LoadedTransactions> {
         val initial = lastTransactionBlockNumber == 0L
 
         return transactionProvider.getInternalTransactions(lastTransactionBlockNumber)
                 .flatMap { providerInternalTransactions ->
-                    rxSingle(rxIoDispatcher) {
-                        unseen(providerInternalTransactions, lastTransactionBlockNumber).also { handle(it) }
-                    }
+                    rxSingle(rxIoDispatcher) { unseen(providerInternalTransactions, lastTransactionBlockNumber) }
                 }
                 .map { unseenTransactions ->
-                    Pair(unseenTransactions.map { it.ethereumTransaction() }, initial)
+                    LoadedTransactions(
+                        transactions = unseenTransactions.map { it.ethereumTransaction() },
+                        initial = initial,
+                        internalTransactions = unseenTransactions.map { it.internalTransaction() }
+                    )
                 }
-                .onErrorReturnItem(Pair(listOf(), initial))
+                .onErrorReturnItem(LoadedTransactions(listOf(), initial))
     }
 
 }

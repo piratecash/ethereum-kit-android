@@ -5,6 +5,7 @@ import io.horizontalsystems.ethereumkit.core.ITransactionSyncer
 import io.horizontalsystems.ethereumkit.core.TransactionManager
 import io.horizontalsystems.ethereumkit.core.storage.TransactionSyncSourceStorage
 import io.horizontalsystems.ethereumkit.models.SyncSource
+import io.horizontalsystems.ethereumkit.models.LoadedTransactions
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.reactivex.Single
 import kotlinx.coroutines.Dispatchers
@@ -20,13 +21,13 @@ class MerkleTransactionSyncer(
 
     override val requiresExplorer = false
 
-    override fun getTransactionsSingle(): Single<Pair<List<Transaction>, Boolean>> =
+    override fun getTransactionsSingle(): Single<LoadedTransactions> =
         rxSingle(Dispatchers.IO) { manager.hashes() }
             .flatMap(::sync)
 
     @OptIn(ExperimentalStdlibApi::class)
-    private fun sync(hashes: List<MerkleTransactionHash>): Single<Pair<List<Transaction>, Boolean>> {
-        if (hashes.isEmpty()) return Single.just(Pair(listOf(), false))
+    private fun sync(hashes: List<MerkleTransactionHash>): Single<LoadedTransactions> {
+        if (hashes.isEmpty()) return Single.just(LoadedTransactions(listOf(), false))
 
         val singles = hashes.map { tx ->
             blockchain.transaction(tx.hash)
@@ -61,7 +62,7 @@ class MerkleTransactionSyncer(
                 manager.handle(completedTxHashes + failedTxHashes)
                 syncSourceStorage.saveAll(completedTxHashes + failedTxHashes, SyncSource.MERKLE)
 
-                Pair(failedTxs, false)
+                LoadedTransactions(failedTxs, false)
             }
         }
     }

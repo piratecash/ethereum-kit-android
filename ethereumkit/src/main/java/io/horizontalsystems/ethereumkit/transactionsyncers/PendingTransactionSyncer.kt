@@ -7,6 +7,7 @@ import io.horizontalsystems.ethereumkit.core.ITransactionStorage
 import io.horizontalsystems.ethereumkit.core.ITransactionSyncer
 import io.horizontalsystems.ethereumkit.core.TransactionManager
 import io.horizontalsystems.ethereumkit.core.rxIoDispatcher
+import io.horizontalsystems.ethereumkit.models.LoadedTransactions
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.reactivex.Single
 import kotlinx.coroutines.rx2.rxSingle
@@ -27,13 +28,13 @@ class PendingTransactionSyncer(
 
     override val requiresExplorer = false
 
-    override fun getTransactionsSingle(): Single<Pair<List<Transaction>, Boolean>> =
+    override fun getTransactionsSingle(): Single<LoadedTransactions> =
         rxSingle(rxIoDispatcher) { storage.getPendingTransactions() }
             .flatMap(::confirm)
 
-    private fun confirm(pendingTransactions: List<Transaction>): Single<Pair<List<Transaction>, Boolean>> {
+    private fun confirm(pendingTransactions: List<Transaction>): Single<LoadedTransactions> {
         if (pendingTransactions.isEmpty()) {
-            return Single.just(Pair(listOf(), false))
+            return Single.just(LoadedTransactions(listOf(), false))
         }
 
         logger.d { "Checking ${pendingTransactions.size} pending transaction(s) for confirmation" }
@@ -80,7 +81,7 @@ class PendingTransactionSyncer(
                 }
 
                 // Return empty list since we've already handled via transactionManager
-                Pair(listOf<Transaction>(), false)
+                LoadedTransactions(listOf(), false)
             }
         }
     }

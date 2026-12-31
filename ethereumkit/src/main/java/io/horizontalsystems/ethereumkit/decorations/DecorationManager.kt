@@ -126,16 +126,18 @@ class DecorationManager(
         return AccountDelegation(delegate, isActive = delegate == currentAddress && !delegate.isZero)
     }
 
+    internal suspend fun storedInternalTransactions(transactions: List<Transaction>): List<InternalTransaction> =
+        if (transactions.size > 100) {
+            storage.getInternalTransactions()
+        } else {
+            storage.getInternalTransactionsByHashes(transactions.map { it.hash })
+        }
+
     private suspend fun getInternalTransactionsMap(
         transactions: List<Transaction>,
         provided: List<InternalTransaction>?
     ): Map<String, List<InternalTransaction>> {
-        val internalTransactions: List<InternalTransaction> = provided ?: if (transactions.size > 100) {
-            storage.getInternalTransactions()
-        } else {
-            val hashes = transactions.map { it.hash }
-            storage.getInternalTransactionsByHashes(hashes)
-        }
+        val internalTransactions: List<InternalTransaction> = provided ?: storedInternalTransactions(transactions)
 
         val map: MutableMap<String, List<InternalTransaction>> = mutableMapOf()
 

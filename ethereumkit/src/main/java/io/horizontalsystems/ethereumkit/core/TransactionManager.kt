@@ -94,10 +94,18 @@ class TransactionManager(
 
     // Not cancellable: a disposed caller must not leave transactions saved without their tags.
     // Locked: save() reads, merges and replaces rows, so concurrent writers would overwrite each other's fields.
-    suspend fun handle(transactions: List<Transaction>, initial: Boolean = false): List<FullTransaction> =
-        withContext(NonCancellable) { handleMutex.withLock { handleLocked(transactions, initial) } }
+    suspend fun handle(
+        transactions: List<Transaction>,
+        initial: Boolean = false,
+        internalTransactions: List<InternalTransaction> = emptyList()
+    ): List<FullTransaction> =
+        withContext(NonCancellable) { handleMutex.withLock { handleLocked(transactions, initial, internalTransactions) } }
 
-    private suspend fun handleLocked(transactions: List<Transaction>, initial: Boolean): List<FullTransaction> {
+    private suspend fun handleLocked(
+        transactions: List<Transaction>,
+        initial: Boolean,
+        internalTransactions: List<InternalTransaction>
+    ): List<FullTransaction> {
         if (transactions.isEmpty()) return listOf()
 
         save(transactions)
@@ -108,7 +116,11 @@ class TransactionManager(
         // would fail decoration even though storage had complete data.
         val allHashes = (transactions + failedTransactions).map { it.hash }
         val mergedTransactions = storage.getTransactions(allHashes)
-        val fullTransactions = decorationManager.decorateTransactions(mergedTransactions)
+        val fullTransactions = decorationManager.decorateTransactions(
+            mergedTransactions,
+            // The last duplicate wins, as it does in storage.
+            (decorationManager.storedInternalTransactions(mergedTransactions) + internalTransactions).associateBy { it }.values.toList()
+        )
 
         val transactionWithTags = mutableListOf<TransactionWithTags>()
         val allTags = mutableListOf<TransactionTag>()
@@ -121,6 +133,8 @@ class TransactionManager(
         }
 
         storage.saveTags(allTags)
+        // Last: the stored internal transactions are the position of their loader.
+        if (internalTransactions.isNotEmpty()) storage.saveInternalTransactions(internalTransactions)
 
         fullTransactionsSubject.onNext(Pair(fullTransactions, initial))
         fullTransactionsWithTagsSubject.onNext(transactionWithTags)

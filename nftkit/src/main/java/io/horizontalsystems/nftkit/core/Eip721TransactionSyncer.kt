@@ -3,6 +3,7 @@ package io.horizontalsystems.nftkit.core
 import io.horizontalsystems.ethereumkit.core.ITransactionProvider
 import io.horizontalsystems.ethereumkit.core.ITransactionSyncer
 import io.horizontalsystems.ethereumkit.models.ProviderEip721Transaction
+import io.horizontalsystems.ethereumkit.models.LoadedTransactions
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.horizontalsystems.nftkit.models.Eip721Event
 import io.horizontalsystems.nftkit.models.Nft
@@ -39,11 +40,11 @@ class Eip721TransactionSyncer(
         listener?.didSync(nfts, NftType.Eip721)
     }
 
-    override fun getTransactionsSingle(): Single<Pair<List<Transaction>, Boolean>> =
+    override fun getTransactionsSingle(): Single<LoadedTransactions> =
         rxSingle(Dispatchers.IO) { storage.lastEip721Event()?.blockNumber ?: 0 }
             .flatMap(::syncFrom)
 
-    private fun syncFrom(lastTransactionBlockNumber: Long): Single<Pair<List<Transaction>, Boolean>> {
+    private fun syncFrom(lastTransactionBlockNumber: Long): Single<LoadedTransactions> {
         val initial: Boolean = lastTransactionBlockNumber == 0L
 
         return transactionProvider.getEip721Transactions(lastTransactionBlockNumber + 1)
@@ -68,8 +69,8 @@ class Eip721TransactionSyncer(
                     )
 
                 }
-                Pair(array, initial)
+                LoadedTransactions(array, initial)
             }
-            .onErrorReturnItem(Pair(listOf(), initial))
+            .onErrorReturnItem(LoadedTransactions(listOf(), initial))
     }
 }

@@ -206,6 +206,8 @@ class Erc20Kit(
                     transactionSaver = transactionSaver,
                     syncSourceStorage = ethereumKit.transactionSyncSourceStorage,
                     chainHeadProvider = ethereumKit,
+                    transactionManager = ethereumKit.transactionManager,
+                    scanListener = ethereumKit,
                     log = kitLogger(ethereumKit.chain.id)
                 )
             )

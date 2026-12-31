@@ -307,6 +307,45 @@ class EthereumKitNetworkPauseTest {
         assertEquals(1, historicalSyncer.startCount)
     }
 
+    @Test
+    fun onTokenBlocksScanned_portionStored_counterGoesDown() {
+        val kit = kitBehindHead()
+        assertEquals(99_900L, kit.blocksRemaining())
+
+        kit.onTokenBlocksScanned(60_000L)
+
+        assertEquals(40_000L, kit.blocksRemaining())
+    }
+
+    // An explorer outage is swallowed, so Synced is published even though the token scan did not finish.
+    @Test
+    fun syncState_syncedAfterUnfinishedScan_keepsCounter() {
+        val kit = kitBehindHead()
+        kit.onTokenBlocksScanned(60_000L)
+
+        finishSync()
+
+        assertEquals(40_000L, kit.blocksRemaining())
+    }
+
+    @Test
+    fun onTokenScanClosed_scanBehindHead_hidesCounter() {
+        val kit = kitBehindHead()
+
+        kit.onTokenScanClosed()
+
+        assertEquals(EthereumKit.ForwardSyncState.Idle, kit.forwardSyncState.value)
+    }
+
+    private fun kitBehindHead(): EthereumKit {
+        val kit = ethereumKit(chain = Chain.BinanceSmartChain, lastScannedBlock = 100L)
+        kit.start()
+        kit.onUpdateLastBlockHeight(100_000L)
+        return kit
+    }
+
+    private fun EthereumKit.blocksRemaining() = (forwardSyncState.value as? EthereumKit.ForwardSyncState.Syncing)?.blocksRemaining
+
     private fun startedKit(): EthereumKit {
         val kit = ethereumKit()
         kit.start()
@@ -321,7 +360,9 @@ class EthereumKitNetworkPauseTest {
     private fun ethereumKit(
         ownChainRpcSource: RpcSource.Http? = null,
         scanHistoricalEip20Requested: Boolean = false,
-        eip20Storage: IEip20Storage = this.eip20Storage
+        eip20Storage: IEip20Storage = this.eip20Storage,
+        chain: Chain = Chain.Ethereum,
+        lastScannedBlock: Long? = null
     ): EthereumKit {
         coEvery { blockchain.storedLastBlockHeight() } returns storedBlockHeight
         coEvery { blockchain.storedAccountState() } returns storedAccountState
@@ -334,10 +375,10 @@ class EthereumKitNetworkPauseTest {
             nonceProvider = mockk(relaxed = true),
             transactionManager = transactionManager,
             transactionSyncManager = transactionSyncManager,
-            scheduler = ExplorerSyncScheduler(Chain.Ethereum, clock),
+            scheduler = ExplorerSyncScheduler(chain, clock),
             connectionManager = mockk(relaxed = true),
             address = Address("0x3535353535353535353535353535353535353535"),
-            chain = Chain.Ethereum,
+            chain = chain,
             walletId = "wallet",
             transactionProvider = mockk(relaxed = true),
             ownChainRpcSource = ownChainRpcSource,
@@ -348,7 +389,7 @@ class EthereumKitNetworkPauseTest {
             transactionSyncSourceStorage = mockk(relaxed = true),
             rawTransactionBroadcaster = rawTransactionBroadcaster,
             transactionRescanner = mockk(),
-            lastScannedBlock = null,
+            lastScannedBlock = lastScannedBlock,
             state = EthereumKitState().apply {
                 lastBlockHeight = storedBlockHeight
                 accountState = storedAccountState
@@ -399,6 +440,8 @@ class EthereumKitNetworkPauseTest {
         override suspend fun saveIfAbsent(events: List<Eip20Event>) = Unit
         override suspend fun deleteZeroValueDuplicate(hash: ByteArray, contractAddress: Address, from: Address, to: Address) = Unit
         override suspend fun saveSyncBlockInfo(lastScannedBlock: Long?, historicalMinScannedBlock: Long?) = Unit
+        override suspend fun getNodeScannedBlock(): Long? = suspended(null)
+        override suspend fun saveNodeScannedBlock(blockNumber: Long) = Unit
         override suspend fun clearForeignSyncState(chainHead: Long, margin: Long) = false
 
         private suspend fun <T> suspended(value: T): T {

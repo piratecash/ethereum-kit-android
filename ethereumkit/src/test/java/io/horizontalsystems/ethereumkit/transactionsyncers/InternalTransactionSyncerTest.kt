@@ -8,10 +8,8 @@ import io.horizontalsystems.ethereumkit.models.InternalTransaction
 import io.horizontalsystems.ethereumkit.models.ProviderInternalTransaction
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.horizontalsystems.ethereumkit.models.TransactionTag
-import io.mockk.Runs
 import io.mockk.coEvery
 import io.mockk.coVerify
-import io.mockk.just
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.spyk
@@ -45,7 +43,6 @@ class InternalTransactionSyncerTest {
             hash = ByteArray(32) { 1 }, traceId = "0", blockNumber = 50L, from = address, to = address, value = BigInteger.ONE
         )
         coEvery { storage.getInternalTransactionsByHashes(any()) } returns emptyList()
-        coEvery { storage.saveInternalTransactions(any()) } just Runs
 
         val requestedBlock = slot<Long>()
         val provider = mockk<ITransactionProvider>()
@@ -57,20 +54,36 @@ class InternalTransactionSyncerTest {
     }
 
     @Test
-    fun getTransactionsSingle_recordsAlreadyStored_areNeitherSavedNorEmitted() {
+    fun getTransactionsSingle_recordsAlreadyStored_areNotReturned() {
         val hash = ByteArray(32) { 1 }
         val stored = InternalTransaction(hash = hash, traceId = "0", blockNumber = 10L, from = address, to = address, value = BigInteger.ONE)
         val storage = mockk<ITransactionStorage>()
         coEvery { storage.getLastInternalTransaction() } returns stored
         coEvery { storage.getInternalTransactionsByHashes(any()) } returns listOf(stored)
-        coEvery { storage.saveInternalTransactions(any()) } just Runs
 
         val provider = mockk<ITransactionProvider>()
         coEvery { provider.getInternalTransactions(10L) } returns Single.just(listOf(internalTx(hash, 10L, "0")))
 
-        val (transactions, _) = InternalTransactionSyncer(provider, storage).getTransactionsSingle().blockingGet()
+        val loaded = InternalTransactionSyncer(provider, storage).getTransactionsSingle().blockingGet()
 
-        assertEquals(emptyList<Transaction>(), transactions)
+        assertEquals(emptyList<Transaction>(), loaded.transactions)
+        assertEquals(emptyList<InternalTransaction>(), loaded.internalTransactions)
+    }
+
+    // The stored internal transactions are the position of this loader, so it must not move while fetching.
+    @Test
+    fun getTransactionsSingle_newRecords_returnsThemWithoutSaving() {
+        val hash = ByteArray(32) { 1 }
+        val storage = mockk<ITransactionStorage>()
+        coEvery { storage.getLastInternalTransaction() } returns null
+        coEvery { storage.getInternalTransactionsByHashes(any()) } returns emptyList()
+        val provider = mockk<ITransactionProvider>()
+        coEvery { provider.getInternalTransactions(0L) } returns Single.just(listOf(internalTx(hash, 10L, "0")))
+
+        val loaded = InternalTransactionSyncer(provider, storage).getTransactionsSingle().blockingGet()
+
+        assertEquals(listOf(hash.toHexString()), loaded.transactions.map { it.hashString })
+        assertEquals(listOf(hash.toHexString() to "0"), loaded.internalTransactions.map { it.hashString to it.traceId })
         coVerify(exactly = 0) { storage.saveInternalTransactions(any()) }
     }
 
@@ -98,10 +111,11 @@ class InternalTransactionSyncerTest {
         val storage = spyk(FakeInternalTransactionStorage())
         val syncer = InternalTransactionSyncer(provider, storage)
 
-        syncer.getTransactionsSingle().blockingGet()
+        storage.saveInternalTransactions(syncer.getTransactionsSingle().blockingGet().internalTransactions)
 
-        val (round2Transactions, _) = syncer.getTransactionsSingle().blockingGet()
-        assertEquals(listOf(hashB2, c.hash).map { it.toHexString() }, round2Transactions.map { it.hash.toHexString() })
+        val round2 = syncer.getTransactionsSingle().blockingGet()
+        storage.saveInternalTransactions(round2.internalTransactions)
+        assertEquals(listOf(hashB2, c.hash).map { it.toHexString() }, round2.transactions.map { it.hash.toHexString() })
         coVerify(exactly = 1) {
             storage.getInternalTransactionsByHashes(match { it.size == 1 && it[0].contentEquals(hashB) })
         }

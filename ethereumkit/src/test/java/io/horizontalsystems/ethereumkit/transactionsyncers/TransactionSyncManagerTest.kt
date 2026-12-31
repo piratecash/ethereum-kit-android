@@ -11,11 +11,13 @@ import io.horizontalsystems.ethereumkit.core.TransactionManager
 import io.horizontalsystems.ethereumkit.decorations.DecorationManager
 import io.horizontalsystems.ethereumkit.models.Address
 import io.horizontalsystems.ethereumkit.models.InternalTransaction
+import io.horizontalsystems.ethereumkit.models.LoadedTransactions
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.horizontalsystems.ethereumkit.models.TransactionTag
 import io.reactivex.Single
 import io.reactivex.plugins.RxJavaPlugins
 import io.reactivex.schedulers.Schedulers
+import io.reactivex.subjects.SingleSubject
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -85,6 +87,76 @@ class TransactionSyncManagerTest {
     }
 
     @Test
+    fun sync_rowsStored_tellsEachLoaderItsOwnRowsBeforeSynced() = runTest {
+        val storage = FakeTransactionStorage()
+        val syncManager = TransactionSyncManager(transactionManager(storage), KermitLogger.withTag("Test"))
+        val told = mutableMapOf<Int, List<Int>>()
+        listOf<Byte>(1, 2).forEach { seed ->
+            syncManager.add(RecordingSyncer(true, loaded(seed)) { rows ->
+                rows.forEach { assertNotNull(storage.getTransaction(it.hash)) }
+                assertTrue(syncManager.syncState is EthereumKit.SyncState.Syncing)
+                told[seed.toInt()] = rows.map { it.hash[0].toInt() }
+            })
+        }
+
+        syncAndAwait(syncManager)
+
+        assertEquals(mapOf(1 to listOf(1), 2 to listOf(2)), told)
+    }
+
+    @Test
+    fun sync_loaderFailsToMovePosition_tellsTheOthersAndEndsSynced() {
+        val syncManager = TransactionSyncManager(transactionManager(FakeTransactionStorage()), KermitLogger.withTag("Test"))
+        var told = false
+        syncManager.add(RecordingSyncer(true, loaded(1)) { error("disk full") })
+        syncManager.add(RecordingSyncer(true, loaded(2)) { told = true })
+
+        syncAndAwait(syncManager)
+
+        assertTrue(told)
+    }
+
+    @Test
+    fun sync_storingRowsFails_tellsNoLoader() {
+        val storage = FakeTransactionStorage().apply { failRows = true }
+        val syncManager = TransactionSyncManager(transactionManager(storage), KermitLogger.withTag("Test"))
+        var told = 0
+        syncManager.add(RecordingSyncer(true, loaded(1)) { told++ })
+
+        syncManager.sync()
+
+        assertTrue(syncManager.syncState is EthereumKit.SyncState.NotSynced)
+        assertEquals(0, told)
+    }
+
+    @Test
+    fun sync_pausedBeforeLastLoaderAnswers_storesNothingAndNextSyncBringsAll() = runTest {
+        val storage = FakeTransactionStorage()
+        val syncManager = TransactionSyncManager(transactionManager(storage), KermitLogger.withTag("Test"))
+        val slowAnswer = SingleSubject.create<LoadedTransactions>()
+        var told = 0
+        val payout = InternalTransaction(hash(1), "0", 10, from = OTHER_ADDRESS, to = ADDRESS, value = BigInteger.TEN)
+        val row = Transaction(hash(1), 1L, false, blockNumber = 10)
+        storage.save(listOf(row))
+        syncManager.add(RecordingSyncer(true, Single.just(LoadedTransactions(listOf(row), false, listOf(payout)))) { told++ })
+        syncManager.add(RecordingSyncer(true, slowAnswer))
+
+        syncManager.sync()
+        syncManager.pause()
+        slowAnswer.onSuccess(LoadedTransactions(emptyList(), false))
+
+        assertEquals(0, told)
+        assertEquals(emptyList<InternalTransaction>(), storage.internalTransactions)
+
+        syncManager.resume()
+        syncAndAwait(syncManager)
+
+        assertEquals(1, told)
+        assertEquals(listOf(payout), storage.internalTransactions)
+        assertTrue(TransactionTag.EVM_COIN_INCOMING in storage.tags.map { it.name })
+    }
+
+    @Test
     fun handle_authoritativeNativeTransactionAfterResync_replacesCorruptedValue() = runTest {
         val hash = ByteArray(32) { it.toByte() }
         val corruptedValue = BigInteger.ONE
@@ -107,7 +179,7 @@ class TransactionSyncManagerTest {
         val explorer = RecordingSyncer(requiresExplorer = true)
         val rpcOnly = RecordingSyncer(
             requiresExplorer = false,
-            result = Single.just(Pair(listOf(Transaction(hash, 1L, false)), false))
+            result = Single.just(LoadedTransactions(listOf(Transaction(hash, 1L, false)), false))
         )
         syncManager.add(explorer)
         syncManager.add(rpcOnly)
@@ -186,18 +258,21 @@ class TransactionSyncManagerTest {
 
     private class RecordingSyncer(
         override val requiresExplorer: Boolean,
-        private val result: Single<Pair<List<Transaction>, Boolean>> =
-            Single.just(Pair(emptyList(), false))
+        private val result: Single<LoadedTransactions> =
+            Single.just(LoadedTransactions(emptyList(), false)),
+        private val onSaved: suspend (List<Transaction>) -> Unit = {}
     ) : ITransactionSyncer {
         var calls = 0
             private set
         var tokenBalanceChanges = 0
             private set
 
-        override fun getTransactionsSingle(): Single<Pair<List<Transaction>, Boolean>> {
+        override fun getTransactionsSingle(): Single<LoadedTransactions> {
             calls++
             return result
         }
+
+        override suspend fun onTransactionsSaved(transactions: List<Transaction>) = onSaved(transactions)
 
         override fun onTokenBalanceChanged() {
             tokenBalanceChanges++
@@ -220,16 +295,19 @@ class TransactionSyncManagerTest {
     }
 
     private fun transactionSyncer(transaction: Transaction) = object : ITransactionSyncer {
-        override fun getTransactionsSingle(): Single<Pair<List<Transaction>, Boolean>> =
-            Single.just(Pair(listOf(transaction), false))
+        override fun getTransactionsSingle(): Single<LoadedTransactions> =
+            Single.just(LoadedTransactions(listOf(transaction), false))
     }
 
+    private fun hash(seed: Byte) = ByteArray(32) { seed }
+
+    private fun loaded(seed: Byte) = Single.just(LoadedTransactions(listOf(Transaction(hash(seed), 1L, false, blockNumber = 10)), false))
+
     private fun transactionManager(storage: ITransactionStorage): TransactionManager {
-        val address = Address("0x0000000000000000000000000000000000000001")
         return TransactionManager(
-            address = address,
+            address = ADDRESS,
             storage = storage,
-            decorationManager = DecorationManager(address, storage, AccountDelegationState()),
+            decorationManager = DecorationManager(ADDRESS, storage, AccountDelegationState()),
             blockchain = unusedProxy(IBlockchain::class.java),
             provider = unusedProxy(ITransactionProvider::class.java)
         )
@@ -241,8 +319,16 @@ class TransactionSyncManagerTest {
             error("Unexpected call to ${method.name}")
         } as T
 
+    private companion object {
+        val ADDRESS = Address("0x0000000000000000000000000000000000000001")
+        val OTHER_ADDRESS = Address("0x0000000000000000000000000000000000000002")
+    }
+
     private class FakeTransactionStorage : ITransactionStorage {
         private val transactions = mutableListOf<Transaction>()
+        val internalTransactions = mutableListOf<InternalTransaction>()
+        val tags = mutableListOf<TransactionTag>()
+        var failRows = false
 
         override suspend fun <R> inTransaction(block: suspend () -> R): R = error("unused")
         override suspend fun getOldestBlockNumber(): Long? = error("unused")
@@ -268,6 +354,7 @@ class TransactionSyncManagerTest {
         override suspend fun getOldestTransactionTimestamp(tags: List<List<String>>): Long? = null
 
         override suspend fun save(transactions: List<Transaction>) {
+            check(!failRows)
             transactions.forEach { transaction ->
                 this.transactions.removeAll { it.hash.contentEquals(transaction.hash) }
                 this.transactions.add(transaction)
@@ -289,8 +376,13 @@ class TransactionSyncManagerTest {
             hashes: List<ByteArray>
         ): List<InternalTransaction> = emptyList()
 
-        override suspend fun saveInternalTransactions(internalTransactions: List<InternalTransaction>) {}
-        override suspend fun saveTags(tags: List<TransactionTag>) {}
+        override suspend fun saveInternalTransactions(internalTransactions: List<InternalTransaction>) {
+            this.internalTransactions += internalTransactions
+        }
+
+        override suspend fun saveTags(tags: List<TransactionTag>) {
+            this.tags += tags
+        }
         override suspend fun getDistinctTokenContractAddresses(): List<String> = emptyList()
         override suspend fun getTransactionsAfter(hash: ByteArray?): List<Transaction> =
             emptyList()

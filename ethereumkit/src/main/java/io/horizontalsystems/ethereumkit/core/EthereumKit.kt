@@ -121,7 +121,7 @@ class EthereumKit(
     private val state: EthereumKitState = EthereumKitState(),
     val eventListenerFactory: EventListener.Factory? = null,
     val nameResolver: DatabaseNameResolver = DatabaseNameResolver.Identity,
-) : IBlockchainListener, ChainHeadProvider {
+) : IBlockchainListener, ChainHeadProvider, TokenScanListener {
 
     /** Scanning ERC-20 logs needs HTTP RPC endpoints, which a WebSocket source does not provide. */
     val scanHistoricalEip20: Boolean = scanHistoricalEip20Requested && ownChainRpcSource != null
@@ -194,6 +194,7 @@ class EthereumKit(
     private val _forwardSyncState = MutableStateFlow<ForwardSyncState>(ForwardSyncState.Idle)
     val forwardSyncState: StateFlow<ForwardSyncState> get() = _forwardSyncState
 
+    @Volatile
     private var lastForwardSyncTip: Long = lastScannedBlock ?: 0L
 
     init {
@@ -223,23 +224,16 @@ class EthereumKit(
             )
         }
 
-        // Clear forward sync gap indicator when tx sync completes
         transactionSyncManager.syncStateAsync
             .filter { it is SyncState.Synced || it is SyncState.NotSynced }
             .subscribeOn(Schedulers.io())
             .subscribe { syncState ->
                 scheduler.markSyncFinished()
 
-                if (syncState is SyncState.Synced) {
-                    // Advance tip to chain height — gap resolves to 0 on next recompute
-                    state.lastBlockHeight?.let { lastForwardSyncTip = it }
-                    state.lastBlockHeight?.let { updateForwardSyncState(it) }
-                } else {
-                    // On error: clear indicator directly without advancing tip.
-                    // Tip stays old so the gap will reappear on next onUpdateLastBlockHeight
-                    // (which triggers a retry). This is correct: the gap IS still there.
-                    _forwardSyncState.value = ForwardSyncState.Idle
-                }
+                // The tip belongs to the token scan: Synced is published after a failed scan too.
+                // On error only the indicator is cleared: the gap is still there and reappears
+                // on next onUpdateLastBlockHeight (which triggers a retry).
+                if (syncState is SyncState.NotSynced) _forwardSyncState.value = ForwardSyncState.Idle
 
                 if (started.get()) runDeferredSync()
             }.let {
@@ -607,6 +601,15 @@ class EthereumKit(
     //IBlockchainListener
     //
 
+    override fun onTokenBlocksScanned(blockNumber: Long) {
+        lastForwardSyncTip = blockNumber
+        state.lastBlockHeight?.let(::updateForwardSyncState)
+    }
+
+    override fun onTokenScanClosed() {
+        state.lastBlockHeight?.let(::onTokenBlocksScanned)
+    }
+
     private fun updateForwardSyncState(chainTip: Long) {
         _forwardSyncState.value = computeForwardSyncState(chain, lastForwardSyncTip, chainTip)
     }
@@ -945,7 +948,7 @@ class EthereumKit(
             val lastScannedBlock = EthereumKitDatabases.readOrClose(databases::close) {
                 state.lastBlockHeight = storage.getLastBlockHeight()
                 state.accountState = storage.getAccountState()
-                erc20Storage.getLastScannedBlock()
+                erc20Storage.getLastScannedBlock()?.takeIf { it > 0 } ?: erc20Storage.getNodeScannedBlock()
             }
 
             val connectionManager = ConnectionManager.getInstance(application)

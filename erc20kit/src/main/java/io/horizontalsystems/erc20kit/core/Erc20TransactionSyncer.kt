@@ -5,13 +5,19 @@ import io.horizontalsystems.ethereumkit.core.ChainHeadProvider
 import io.horizontalsystems.ethereumkit.core.IEip20Storage
 import io.horizontalsystems.ethereumkit.core.ITransactionProvider
 import io.horizontalsystems.ethereumkit.core.ITransactionSyncer
+import io.horizontalsystems.ethereumkit.core.LogScanNotServedException
+import io.horizontalsystems.ethereumkit.core.TokenScanListener
 import io.horizontalsystems.ethereumkit.core.TokenTransactionProvider
+import io.horizontalsystems.ethereumkit.core.TransactionManager
 import io.horizontalsystems.ethereumkit.core.storage.TransactionSyncSourceStorage
+import io.horizontalsystems.ethereumkit.models.LoadedTransactions
 import io.horizontalsystems.ethereumkit.models.ProviderTokenTransaction
 import io.horizontalsystems.ethereumkit.models.SyncSource
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.reactivex.Single
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.rx2.await
 import kotlinx.coroutines.rx2.rxSingle
 
 class Erc20TransactionSyncer(
@@ -22,16 +28,12 @@ class Erc20TransactionSyncer(
     private val transactionSaver: TransactionSaver,
     private val syncSourceStorage: TransactionSyncSourceStorage,
     private val chainHeadProvider: ChainHeadProvider,
+    private val transactionManager: TransactionManager,
+    private val scanListener: TokenScanListener,
     private val log: Logger
 ) : ITransactionSyncer {
 
-    private class SyncResult(
-        val transactions: List<ProviderTokenTransaction>,
-        val lastScannedBlock: Long,
-        val persistCursor: Boolean
-    )
-
-    override fun getTransactionsSingle(): Single<Pair<List<Transaction>, Boolean>> =
+    override fun getTransactionsSingle(): Single<LoadedTransactions> =
         // The heal has to run before this sync reads the cursor, or the run would save a value
         // derived from the foreign one and make it permanent.
         rxSingle(Dispatchers.IO) {
@@ -48,70 +50,97 @@ class Erc20TransactionSyncer(
         }
     }
 
-    private fun syncFrom(lastScannedBlock: Long): Single<Pair<List<Transaction>, Boolean>> {
-        val initial = lastScannedBlock == 0L
+    private fun syncFrom(cursor: Long): Single<LoadedTransactions> {
+        val initial = cursor == 0L
 
-        // Overlap to survive small reorgs/late indexing
-        val startBlock = if (lastScannedBlock > SAFETY_OVERLAP) {
-            lastScannedBlock - SAFETY_OVERLAP
+        return rxSingle(Dispatchers.IO) { LoadedTransactions(load(cursor), initial) }
+            .onErrorReturnItem(LoadedTransactions(listOf(), initial))
+    }
+
+    /**
+     * Always tries the explorer first (faster, indexed). The node scan stores its rows itself, so none are returned
+     * for it.
+     */
+    private suspend fun load(cursor: Long): List<Transaction> {
+        val startBlock = withOverlap(cursor)
+        val transfers = try {
+            transactionProvider.getTokenTransactions(startBlock).await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            scanNodes(cursor)
+            return emptyList()
+        }
+
+        saveEvents(transfers)
+        // An empty answer has no rows to wait for, but the historical gate has to see that the explorer was reached.
+        if (transfers.isEmpty()) finishExplorerSync(startBlock)
+        return transfers.map { it.ethereumTransaction() }
+    }
+
+    override suspend fun onTransactionsSaved(transactions: List<Transaction>) {
+        transactions.mapNotNull { it.blockNumber }.maxOrNull()?.let { finishExplorerSync(it) }
+    }
+
+    private suspend fun finishExplorerSync(lastBlock: Long) {
+        saveCursor(lastBlock)
+        scanListener.onTokenScanClosed()
+    }
+
+    private suspend fun scanNodes(cursor: Long) {
+        val provider = tokenTransactionProvider ?: return scanListener.onTokenScanClosed()
+
+        try {
+            val head = provider.fetchBlockNumber()
+            val startBlock = scanStart(cursor, head)
+            log.w { "explorer failed, using own-chain RPC logs fallback from block $startBlock" }
+            scanListener.onTokenBlocksScanned(startBlock)
+            provider.scanTokenTransactions(startBlock, head).collect { savePortion(it, cursor) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: LogScanNotServedException) {
+            log.w { "no node is able to scan RPC logs" }
+            scanListener.onTokenScanClosed()
+        } catch (e: Throwable) {
+            // Without the exception itself: its text may contain the node's address with a key.
+            log.w { "RPC logs scan interrupted (${e.javaClass.simpleName})" }
+        }
+    }
+
+    private suspend fun scanStart(cursor: Long, head: Long): Long {
+        if (cursor > 0) return withOverlap(cursor)
+
+        val recentStart = maxOf(head - fallbackHistoryBlockWindow, 0L)
+        val saved = storage.getNodeScannedBlock()
+        // The nodes may no longer keep much older blocks; the explorer still reads them once it answers.
+        if (saved != null && saved >= recentStart - fallbackHistoryBlockWindow) return withOverlap(saved)
+
+        // Stored before the first request, or a retry would start from a newer head and leave a gap.
+        return recentStart.also { storage.saveNodeScannedBlock(it) }
+    }
+
+    private suspend fun savePortion(portion: TokenTransactionProvider.TokenTransactionsResult, cursor: Long) {
+        saveEvents(portion.transactions)
+        transactionManager.handle(portion.transactions.map { it.ethereumTransaction() }, initial = cursor == 0L)
+        if (cursor == 0L) {
+            storage.saveNodeScannedBlock(portion.lastScannedBlock)
         } else {
-            0L
+            saveCursor(portion.lastScannedBlock)
         }
-
-        // Always try the explorer first (faster, indexed), fall back to own-chain RPC logs on error
-        return requestTokenTransactionsEtherscan(startBlock)
-            .onErrorResumeNext { error -> requestTokenTransactionsRpcLogs(startBlock, error) }
-            .flatMap { result ->
-                rxSingle(Dispatchers.IO) {
-                    transactionSaver.handle(result.transactions)
-                    syncSourceStorage.saveAll(
-                        result.transactions.map { it.hash },
-                        SyncSource.ERC20_SYNCER
-                    )
-                    if (result.persistCursor) {
-                        storage.saveSyncBlockInfo(
-                            lastScannedBlock = result.lastScannedBlock,
-                            historicalMinScannedBlock = null
-                        )
-                    }
-                }.map { result } // we need map to wait for saveSyncBlockInfo finish
-            }
-            .map { result ->
-                Pair(result.transactions.map { it.ethereumTransaction() }, initial)
-            }
-            .onErrorReturnItem(Pair(listOf(), initial))
+        scanListener.onTokenBlocksScanned(portion.lastScannedBlock)
     }
 
-    private fun requestTokenTransactionsEtherscan(startBlock: Long): Single<SyncResult> =
-        transactionProvider.getTokenTransactions(startBlock)
-            .map { list ->
-                SyncResult(
-                    transactions = list,
-                    lastScannedBlock = list.maxOfOrNull { it.blockNumber } ?: startBlock,
-                    persistCursor = true
-                )
-            }
-
-    private fun requestTokenTransactionsRpcLogs(
-        startBlock: Long,
-        explorerError: Throwable
-    ): Single<SyncResult> {
-        val provider = tokenTransactionProvider ?: return Single.error(explorerError)
-        val initial = startBlock == 0L
-        val fromBlock = if (initial) -fallbackHistoryBlockWindow else startBlock
-
-        log.w { "explorer failed, using own-chain RPC logs fallback from block $fromBlock" }
-        if (initial) {
-            // The window scan sees only recent blocks; saving its head would pass the unscanned
-            // history off as synced and the explorer would never fetch it.
-            log.w { "initial fallback: cursor not persisted" }
-        }
-
-        return rxSingle(Dispatchers.IO) {
-            val result = provider.getTokenTransactions(fromBlock)
-            SyncResult(result.transactions, result.lastScannedBlock, persistCursor = !initial)
-        }
+    private suspend fun saveEvents(transfers: List<ProviderTokenTransaction>) {
+        transactionSaver.handle(transfers)
+        syncSourceStorage.saveAll(transfers.map { it.hash }, SyncSource.ERC20_SYNCER)
     }
+
+    private suspend fun saveCursor(blockNumber: Long) {
+        storage.saveSyncBlockInfo(lastScannedBlock = blockNumber, historicalMinScannedBlock = null)
+    }
+
+    /** Overlap to survive small reorgs/late indexing. */
+    private fun withOverlap(blockNumber: Long) = maxOf(blockNumber - SAFETY_OVERLAP, 0L)
 
     companion object {
         private const val SAFETY_OVERLAP = 6L

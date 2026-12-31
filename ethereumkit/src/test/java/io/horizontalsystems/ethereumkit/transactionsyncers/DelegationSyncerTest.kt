@@ -15,6 +15,7 @@ import io.horizontalsystems.ethereumkit.core.hexStringToByteArray
 import io.horizontalsystems.ethereumkit.core.toHexString
 import io.horizontalsystems.ethereumkit.models.Address
 import io.horizontalsystems.ethereumkit.models.DefaultBlockParameter
+import io.horizontalsystems.ethereumkit.models.LoadedTransactions
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.horizontalsystems.ethereumkit.models.rpcTransaction
 import io.horizontalsystems.ethereumkit.models.signAuthorization
@@ -98,7 +99,7 @@ class DelegationSyncerTest {
         rpcResults[candidate.hashHex] = Single.just(delegation(candidate, contract))
         codeResult = Single.just(designator(contract))
 
-        assertEquals(Pair(emptyList<Transaction>(), false), run())
+        assertEquals(LoadedTransactions(emptyList(), false), run())
 
         val row = handled.single().single()
         assertEquals(candidate.hashHex, row.hashHex)
@@ -208,7 +209,7 @@ class DelegationSyncerTest {
         codeResult = Single.just(designator(contract))
         failHandle = true
 
-        assertEquals(Pair(emptyList<Transaction>(), false), run())
+        assertEquals(LoadedTransactions(emptyList(), false), run())
         failHandle = false
         run()
         run()
@@ -249,7 +250,7 @@ class DelegationSyncerTest {
         val first = syncer.getTransactionsSingle().toFuture()
         waitUntil { pending.hasObservers() }
 
-        assertEquals(Pair(emptyList<Transaction>(), false), run())
+        assertEquals(LoadedTransactions(emptyList(), false), run())
         assertEquals(1, getTransactionCalls)
 
         pending.onSuccess(rpcTransaction(candidate.hash, type = 2, authorizations = null))
@@ -269,7 +270,7 @@ class DelegationSyncerTest {
         assertTrue(handleEntered.await(3, TimeUnit.SECONDS))
         first.dispose()
 
-        assertEquals(Pair(emptyList<Transaction>(), false), run())
+        assertEquals(LoadedTransactions(emptyList(), false), run())
         assertEquals(1, bodyRuns)
 
         val found = candidate(seed = 1)

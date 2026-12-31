@@ -5,6 +5,7 @@ import io.horizontalsystems.ethereumkit.core.EthereumKit
 import io.horizontalsystems.ethereumkit.core.ITransactionSyncer
 import io.horizontalsystems.ethereumkit.core.TransactionManager
 import io.horizontalsystems.ethereumkit.core.rxIoDispatcher
+import io.horizontalsystems.ethereumkit.models.LoadedTransactions
 import io.horizontalsystems.ethereumkit.models.Transaction
 import io.reactivex.BackpressureStrategy
 import io.reactivex.Flowable
@@ -13,6 +14,7 @@ import io.reactivex.disposables.CompositeDisposable
 import io.reactivex.disposables.SerialDisposable
 import io.reactivex.schedulers.Schedulers
 import io.reactivex.subjects.PublishSubject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.rx2.rxSingle
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -53,7 +55,7 @@ class TransactionSyncManager(
 
         syncState = EthereumKit.SyncState.Syncing()
 
-        zippedAndHandled(syncers)
+        zippedAndHandled(syncers.toList())
             .subscribeOn(Schedulers.io())
             // subscribe() schedules the sources before it returns the disposable; onSubscribe hands
             // it over while the caller still owns the chain, so a pause can never miss it.
@@ -98,18 +100,35 @@ class TransactionSyncManager(
         syncRpcOnly()
     }
 
-    private fun zipped(syncers: List<ITransactionSyncer>): Single<Pair<List<Transaction>, Boolean>> =
-        Single.zip(syncers.map {
-            it.getTransactionsSingle()
-        }) { array ->
-            array.map { it as Pair<List<Transaction>, Boolean> }
-                .reduce { acc, list ->
-                    Pair(acc.first + list.first, acc.second && list.second)
-                }
+    private fun zipped(syncers: List<ITransactionSyncer>): Single<List<LoadedTransactions>> =
+        Single.zip(syncers.map { it.getTransactionsSingle() }) { array ->
+            array.map { it as LoadedTransactions }
         }
 
     private fun zippedAndHandled(syncers: List<ITransactionSyncer>): Single<Unit> =
-        zipped(syncers).flatMap { transactions -> rxSingle(rxIoDispatcher) { handle(transactions) } }
+        zipped(syncers).flatMap { loaded ->
+            rxSingle(rxIoDispatcher) {
+                handle(loaded.joined())
+                syncers.zip(loaded).forEach { (syncer, own) -> notifySaved(syncer, own.transactions) }
+            }
+        }
+
+    // The rows are stored: a loader that failed to move its position only reads them again next time.
+    private suspend fun notifySaved(syncer: ITransactionSyncer, transactions: List<Transaction>) {
+        try {
+            syncer.onTransactionsSaved(transactions)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logger.w { "sync position not saved (${e.javaClass.simpleName})" }
+        }
+    }
+
+    private fun List<LoadedTransactions>.joined() = LoadedTransactions(
+        transactions = flatMap { it.transactions },
+        initial = all { it.initial },
+        internalTransactions = flatMap { it.internalTransactions }
+    )
 
     /**
      * Publishes the outcome of [run] and repairs it if a concurrent [pause] disposed it.
@@ -169,13 +188,10 @@ class TransactionSyncManager(
             authorizationDelegates = tx1.authorizationDelegates ?: tx2.authorizationDelegates
         )
 
-    private suspend fun handle(result: Pair<List<Transaction>, Boolean>) {
-        val transactions = result.first
-        val initial = result.second
-
+    private suspend fun handle(loaded: LoadedTransactions) {
         val map: MutableMap<String, Transaction> = mutableMapOf()
 
-        for (transaction in transactions) {
+        for (transaction in loaded.transactions) {
             val tx = map[transaction.hashString]
 
             if (tx == null) {
@@ -185,7 +201,7 @@ class TransactionSyncManager(
             }
         }
 
-        transactionManager.handle(map.values.toList(), initial)
+        transactionManager.handle(map.values.toList(), loaded.initial, loaded.internalTransactions)
     }
 
 }
